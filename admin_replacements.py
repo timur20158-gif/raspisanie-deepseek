@@ -141,6 +141,140 @@ def toggle_group_session_mode_and_notify(faculty_code, group_name, new_enabled):
             print(f'Ошибка обновления VK-клавиатуры при смене режима сессии: {e}')
 
 
+def _plural_ru(n, one, few, many):
+    n = abs(int(n))
+    n10 = n % 10
+    n100 = n % 100
+    if n10 == 1 and n100 != 11:
+        return one
+    if 2 <= n10 <= 4 and not (12 <= n100 <= 14):
+        return few
+    return many
+
+
+def _collect_all_groups_for_session_mode():
+    """Все известные учебные группы: из расписания, пользователей, VK и настроек групп."""
+    groups = set()
+    for fac_code, courses in (core.FACULTY_STRUCTURE or {}).items():
+        for _crs, grps in (courses or {}).items():
+            for g in grps or []:
+                if g:
+                    groups.add((fac_code, g))
+    try:
+        with db_connection() as conn:
+            for table in ('users', 'vk_users', 'group_settings'):
+                try:
+                    rows = conn.execute(
+                        f'SELECT DISTINCT COALESCE(faculty, ""), group_name FROM {table} '
+                        f'WHERE group_name IS NOT NULL AND group_name != ""'
+                    ).fetchall()
+                except Exception:
+                    continue
+                for fac, grp in rows:
+                    eff_fac = fac or infer_faculty_by_group(grp)
+                    groups.add((eff_fac, grp))
+    except Exception as e:
+        print(f'Ошибка сбора групп для режима сессии: {e}')
+    return sorted(groups)
+
+
+def get_session_mode_all_stats():
+    """Возвращает (включено_групп, всего_групп, список_групп) для глобального режима сессии."""
+    groups = _collect_all_groups_for_session_mode()
+    if not groups:
+        return 0, 0, []
+    by_exact = {}
+    by_empty = {}
+    try:
+        with db_connection() as conn:
+            rows = conn.execute(
+                'SELECT faculty, group_name, COALESCE(session_mode, 0) FROM group_settings'
+            ).fetchall()
+        for fac, grp, val in rows:
+            if fac:
+                by_exact[(fac, grp)] = int(val or 0)
+            else:
+                by_empty[grp] = int(val or 0)
+    except Exception:
+        pass
+    enabled = 0
+    for fac, grp in groups:
+        val = by_exact.get((fac, grp), by_empty.get(grp, 0))
+        if val == 1:
+            enabled += 1
+    return enabled, len(groups), groups
+
+
+def set_session_mode_all(new_enabled, notify=True):
+    """Включает/выключает режим сессии сразу у всех групп и обновляет меню пользователям."""
+    new_val = 1 if new_enabled else 0
+    _enabled, _total, groups = get_session_mode_all_stats()
+    with db_connection() as conn:
+        cursor = conn.cursor()
+        for fac, grp in groups:
+            cursor.execute(
+                'INSERT INTO group_settings (faculty, group_name, extra_hw_lists, session_mode) '
+                'VALUES (?, ?, 0, ?) '
+                'ON CONFLICT(faculty, group_name) DO UPDATE SET session_mode = excluded.session_mode',
+                (fac, grp, new_val),
+            )
+        # Синхронизируем и старые строки без факультета
+        cursor.execute(
+            'UPDATE group_settings SET session_mode = ? WHERE faculty IS NULL OR faculty = ""',
+            (new_val,),
+        )
+        cursor.execute(
+            'SELECT user_id, subscribed, is_starosta, is_hw_manager, username FROM users '
+            'WHERE COALESCE(is_blocked, 0) = 0 AND group_name IS NOT NULL AND group_name != "" '
+            'AND LOWER(COALESCE(username, "")) != ?',
+            (ADMIN_USERNAME.lower(),),
+        )
+        tg_users = cursor.fetchall()
+        cursor.execute(
+            'SELECT vk_user_id, COALESCE(is_starosta, 0) FROM vk_users '
+            'WHERE COALESCE(is_blocked, 0) = 0 AND group_name IS NOT NULL AND group_name != ""'
+        )
+        vk_users = cursor.fetchall()
+
+    if new_val:
+        tg_msg = (
+            '🎓 <b>РЕЖИМ СЕССИИ ВКЛЮЧЁН ДЛЯ ВСЕХ ГРУПП</b>\n'
+            '<i>Меню обновлено: вместо обычного расписания появилась кнопка «🎓 Сессия».</i>'
+        )
+        vk_msg = (
+            '🎓 РЕЖИМ СЕССИИ ВКЛЮЧЁН ДЛЯ ВСЕХ ГРУПП\n'
+            'Меню обновлено: вместо обычного расписания появилась кнопка «🎓 Сессия».'
+        )
+    else:
+        tg_msg = (
+            '📅 <b>РЕЖИМ СЕССИИ ВЫКЛЮЧЕН ДЛЯ ВСЕХ ГРУПП</b>\n'
+            '<i>Меню возвращено к обычному расписанию пар.</i>'
+        )
+        vk_msg = (
+            '📅 РЕЖИМ СЕССИИ ВЫКЛЮЧЕН ДЛЯ ВСЕХ ГРУПП\n'
+            'Меню возвращено к обычному расписанию пар.'
+        )
+
+    if notify:
+        for u_id, u_sub, u_st, u_hw, u_uname in tg_users:
+            is_st_flag = bool(u_st == 1 or (u_uname or '').lower() == ADMIN_USERNAME.lower())
+            kb = get_main_keyboard(
+                bool(u_sub), is_starosta=is_st_flag, is_hw_manager=bool(u_hw), session_mode=bool(new_val)
+            )
+            enqueue_message(u_id, tg_msg, reply_markup=kb, parse_mode='HTML')
+
+        if vk_users and callable(core.VK_SEND_HOOK):
+            try:
+                import vk_bot
+                for vk_uid, v_st in vk_users:
+                    v_kb = vk_bot.build_main_kb(is_starosta=v_st, session_mode=bool(new_val))
+                    core.enqueue_vk_message(vk_uid, vk_msg, keyboard=v_kb)
+            except Exception as e:
+                print(f'Ошибка обновления VK-клавиатуры (режим сессии у всех): {e}')
+
+    return len(groups), len(tg_users), len(vk_users)
+
+
 def open_special_group_menu(chat_id, user_obj, message_id=None):
     if not is_user_starosta(user_obj):
         return
@@ -234,6 +368,14 @@ def open_special_menu(chat_id, user_obj, message_id=None):
         InlineKeyboardButton('📊 Статистика', callback_data='spec_stats'),
         InlineKeyboardButton('📣 Рассылка', callback_data='spec_broadcast'),
     )
+    sess_all_on, sess_all_total, _ = get_session_mode_all_stats()
+    if sess_all_total > 0 and sess_all_on >= sess_all_total:
+        sess_all_lbl = '🎓 Режим сессии у всех: ВКЛ ✅'
+    elif sess_all_on > 0:
+        sess_all_lbl = f'🎓 Включить режим сессии у всех ({sess_all_on}/{sess_all_total})'
+    else:
+        sess_all_lbl = '🎓 Включить режим сессии у всех'
+    markup.row(InlineKeyboardButton(sess_all_lbl, callback_data='spec_session_all_ask'))
     markup.row(InlineKeyboardButton('⚙️ Система (расписание, БД, сброс)', callback_data='spec_sec_system'))
 
     if message_id:
@@ -698,7 +840,12 @@ def handle_schedule_docx_upload(message):
             by_grp = {}
             for ex in exams:
                 by_grp[ex['group']] = by_grp.get(ex['group'], 0) + 1
+            by_type = {}
+            for ex in exams:
+                tp_lbl = ex.get('exam_type') or 'Экзамен'
+                by_type[tp_lbl] = by_type.get(tp_lbl, 0) + 1
             prev_lines = [f'• {esc(g)}: <b>{c}</b> записей' for g, c in sorted(by_grp.items())]
+            type_line = ' • '.join(f'{esc(tp_l)}: <b>{cnt}</b>' for tp_l, cnt in sorted(by_type.items()))
             import_token = f'sess_{message.from_user.id}_{int(time.time())}'
             save_pending_docx_import(import_token, {
                 '_ts': time.time(),
@@ -712,7 +859,8 @@ def handle_schedule_docx_upload(message):
                 f'🎓 <b>РАСПИСАНИЕ СЕССИИ РАСПОЗНАНО!</b>\n\n'
                 f'{t_line}'
                 f'🏛 <b>Факультет:</b> {esc(get_faculty_short(detected_fac))}\n'
-                f'📊 <b>Всего записей (экзамены/консультации):</b> {len(exams)}\n\n'
+                f'📊 <b>Всего записей (экзамены/зачёты/консультации):</b> {len(exams)}\n'
+                f'   <i>{type_line}</i>\n\n'
                 f'👥 <b>Группы:</b>\n' + '\n'.join(prev_lines)
             )
             markup = InlineKeyboardMarkup(row_width=2)
@@ -1551,6 +1699,8 @@ def open_broadcast_menu(chat_id, user_obj, message_id=None):
     clear_user_state(chat_id)
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(InlineKeyboardButton('📢 Всем пользователям бота', callback_data='bc_target_all'))
+    markup.add(InlineKeyboardButton('👑 Старостам всех групп', callback_data='bc_target_starostas'))
+    markup.add(InlineKeyboardButton('🎯 Конкретному старосте', callback_data='bc_starosta_pick_0'))
     markup.add(InlineKeyboardButton('🎯 Конкретной группе', callback_data='bc_group_pick_fac'))
     fac_btns = [
         InlineKeyboardButton(f'🏛 {get_faculty_short(f)}', callback_data=f'bc_target_fac_{f}')
@@ -1569,7 +1719,11 @@ def open_broadcast_menu(chat_id, user_obj, message_id=None):
 
     text = (
         '📣 <b>МАССОВАЯ РАССЫЛКА ОБЪЯВЛЕНИЙ</b>\n\n'
-        'Выбери, кому отправить сообщение от деканата / администрации:'
+        'Выбери, кому отправить сообщение от деканата / администрации:\n'
+        '• 📢 <b>Всем пользователям</b> — все студенты и старосты (TG + VK + беседы групп)\n'
+        '• 👑 <b>Старостам всех групп</b> — только старостам\n'
+        '• 🎯 <b>Конкретному старосте</b> — выбрать одного старосту из списка\n'
+        '• 🎯 <b>Конкретной группе / факультету / курсу</b> — точечная рассылка'
     )
     if message_id:
         safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
@@ -1583,6 +1737,87 @@ def cmd_broadcast(message):
     open_broadcast_menu(message.chat.id, message.from_user)
 
 
+def _get_broadcast_starostas():
+    """Список всех старост (Telegram + VK) для выбора получателя рассылки."""
+    items = []
+    with db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            'SELECT user_id, COALESCE(username, ""), faculty, course, group_name, managed_group FROM users '
+            'WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0 '
+            'AND LOWER(COALESCE(username, "")) != ?',
+            (ADMIN_USERNAME.lower(),),
+        )
+        for uid, uname, fac, _crs, grp, m_grp in cursor.fetchall():
+            target_grp = m_grp or grp or 'группа не выбрана'
+            eff_fac = fac or infer_faculty_by_group(target_grp)
+            name_lbl = f'@{uname}' if uname else f'ID {uid}'
+            items.append({
+                'platform': 'tg',
+                'id': uid,
+                'faculty': eff_fac,
+                'group': target_grp,
+                'label': f'👑 {name_lbl} • [{get_faculty_short(eff_fac)}] {target_grp}',
+                'sort': (eff_fac, target_grp, 0, name_lbl.lower()),
+            })
+        cursor.execute(
+            'SELECT vk_user_id, COALESCE(full_name, ""), faculty, course, group_name, managed_group FROM vk_users '
+            'WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0'
+        )
+        for vid, fname, fac, _crs, grp, m_grp in cursor.fetchall():
+            target_grp = m_grp or grp or 'группа не выбрана'
+            eff_fac = fac or infer_faculty_by_group(target_grp)
+            name_lbl = fname or f'id{vid}'
+            items.append({
+                'platform': 'vk',
+                'id': vid,
+                'faculty': eff_fac,
+                'group': target_grp,
+                'label': f'👑 {name_lbl} (VK) • [{get_faculty_short(eff_fac)}] {target_grp}',
+                'sort': (eff_fac, target_grp, 1, name_lbl.lower()),
+            })
+    items.sort(key=lambda it: it['sort'])
+    return items
+
+
+def show_broadcast_starostas_list(chat_id, msg_id, page=0):
+    starostas = _get_broadcast_starostas()
+    per_page = 8
+    total_pages = max(1, (len(starostas) + per_page - 1) // per_page)
+    try:
+        page = max(0, min(int(page), total_pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    chunk = starostas[page * per_page:(page + 1) * per_page]
+
+    markup = InlineKeyboardMarkup(row_width=1)
+    if not starostas:
+        text = (
+            '👑 <b>РАССЫЛКА КОНКРЕТНОМУ СТАРОСТЕ</b>\n\n'
+            '✨ <i>Старосты пока не назначены. Назначь их командой /starosta.</i>'
+        )
+    else:
+        for st in chunk:
+            cb = f'bc_star_pick_{st["platform"]}_{st["id"]}'
+            markup.add(InlineKeyboardButton(short_text(st['label'], 58), callback_data=cb))
+        page_note = f' • стр. {page + 1}/{total_pages}' if total_pages > 1 else ''
+        text = (
+            '👑 <b>РАССЫЛКА КОНКРЕТНОМУ СТАРОСТЕ</b>\n\n'
+            f'Найдено старост: <b>{len(starostas)}</b>{page_note}\n'
+            'Выбери, кому отправить сообщение:'
+        )
+        if total_pages > 1:
+            nav_row = []
+            if page > 0:
+                nav_row.append(InlineKeyboardButton('⬅️ Назад', callback_data=f'bc_starosta_pick_{page - 1}'))
+            nav_row.append(InlineKeyboardButton(f'{page + 1}/{total_pages}', callback_data='bc_starosta_noop'))
+            if page < total_pages - 1:
+                nav_row.append(InlineKeyboardButton('Ещё ➡️', callback_data=f'bc_starosta_pick_{page + 1}'))
+            markup.row(*nav_row)
+    markup.add(InlineKeyboardButton('🔙 К рассылке', callback_data='spec_broadcast'))
+    safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
+
+
 def process_broadcast_content(message, payload):
     target = (payload or {}).get('target', 'all')
     clear_user_state(message.chat.id)
@@ -1591,7 +1826,7 @@ def process_broadcast_content(message, payload):
         return
 
     photo_id = message.photo[-1].file_id if message.photo else None
-    raw_text = message.caption if photo_id else (message.text or '')
+    raw_text = (message.caption or '') if photo_id else (message.text or '')
 
     if not photo_id and not raw_text.strip():
         bot.send_message(
@@ -1601,11 +1836,51 @@ def process_broadcast_content(message, payload):
         return
 
     bound_chats = []
+    recipients = []
+    vk_recipients = []
+    target_label = ''
+    display = (payload or {}).get('display', '')
     with db_connection() as conn:
         cursor = conn.cursor()
         if target == 'all':
             cursor.execute('SELECT user_id FROM users WHERE COALESCE(is_blocked, 0) = 0')
+            recipients = [r[0] for r in cursor.fetchall()]
+            cursor.execute('SELECT vk_user_id FROM vk_users WHERE COALESCE(is_blocked, 0) = 0')
+            vk_recipients = [r[0] for r in cursor.fetchall()]
             target_label = 'всем пользователям'
+        elif target == 'starostas':
+            cursor.execute(
+                'SELECT user_id FROM users WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0 '
+                'AND LOWER(COALESCE(username, "")) != ?',
+                (ADMIN_USERNAME.lower(),),
+            )
+            recipients = [r[0] for r in cursor.fetchall()]
+            cursor.execute(
+                'SELECT vk_user_id FROM vk_users WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0'
+            )
+            vk_recipients = [r[0] for r in cursor.fetchall()]
+            target_label = 'всем старостам групп'
+        elif target == 'starosta_one':
+            platform = (payload or {}).get('platform', 'tg')
+            try:
+                t_id = int((payload or {}).get('target_id') or 0)
+            except (TypeError, ValueError):
+                t_id = 0
+            if platform == 'vk':
+                cursor.execute(
+                    'SELECT vk_user_id FROM vk_users WHERE vk_user_id = ? '
+                    'AND COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0',
+                    (t_id,),
+                )
+                vk_recipients = [r[0] for r in cursor.fetchall()]
+            else:
+                cursor.execute(
+                    'SELECT user_id FROM users WHERE user_id = ? '
+                    'AND COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0',
+                    (t_id,),
+                )
+                recipients = [r[0] for r in cursor.fetchall()]
+            target_label = f'старосте {display or t_id}'
         elif target == 'group':
             fac_code = (payload or {}).get('faculty', '')
             grp_name = (payload or {}).get('group_name', '')
@@ -1614,7 +1889,14 @@ def process_broadcast_content(message, payload):
                 'AND group_name = ? AND COALESCE(is_blocked, 0) = 0',
                 (fac_code, grp_name),
             )
+            recipients = [r[0] for r in cursor.fetchall()]
             bound_chats = get_bound_group_chats(fac_code, grp_name)
+            cursor.execute(
+                'SELECT vk_user_id FROM vk_users WHERE (faculty = ? OR faculty = "") '
+                'AND group_name = ? AND COALESCE(is_blocked, 0) = 0',
+                (fac_code, grp_name),
+            )
+            vk_recipients = [r[0] for r in cursor.fetchall()]
             target_label = f'группе {grp_name} [{get_faculty_short(fac_code)}]'
         elif str(target).startswith('fac_'):
             fac_code = str(target).replace('fac_', '')
@@ -1622,37 +1904,40 @@ def process_broadcast_content(message, payload):
                 'SELECT user_id FROM users WHERE faculty = ? AND COALESCE(is_blocked, 0) = 0',
                 (fac_code,),
             )
+            recipients = [r[0] for r in cursor.fetchall()]
+            cursor.execute(
+                'SELECT vk_user_id FROM vk_users WHERE faculty = ? AND COALESCE(is_blocked, 0) = 0',
+                (fac_code,),
+            )
+            vk_recipients = [r[0] for r in cursor.fetchall()]
             target_label = f'факультету {get_faculty_short(fac_code)}'
         else:
             cursor.execute(
                 'SELECT user_id FROM users WHERE course = ? AND COALESCE(is_blocked, 0) = 0',
                 (int(target),),
             )
-            target_label = f'{target} курсу'
-        recipients = [r[0] for r in cursor.fetchall()]
-
-        if target == 'all':
-            cursor.execute('SELECT vk_user_id FROM vk_users WHERE COALESCE(is_blocked, 0) = 0')
-        elif target == 'group':
-            cursor.execute(
-                'SELECT vk_user_id FROM vk_users WHERE (faculty = ? OR faculty = "") '
-                'AND group_name = ? AND COALESCE(is_blocked, 0) = 0',
-                ((payload or {}).get('faculty', ''), (payload or {}).get('group_name', '')),
-            )
-        elif str(target).startswith('fac_'):
-            cursor.execute(
-                'SELECT vk_user_id FROM vk_users WHERE faculty = ? AND COALESCE(is_blocked, 0) = 0',
-                (str(target).replace('fac_', ''),),
-            )
-        else:
+            recipients = [r[0] for r in cursor.fetchall()]
             cursor.execute(
                 'SELECT vk_user_id FROM vk_users WHERE course = ? AND COALESCE(is_blocked, 0) = 0',
                 (int(target),),
             )
-        vk_recipients = [r[0] for r in cursor.fetchall()]
-    all_targets = recipients + [cid for cid in bound_chats if cid not in recipients]
+            vk_recipients = [r[0] for r in cursor.fetchall()]
+            target_label = f'{target} курсу'
 
-    header = '📢 <b>ВАЖНОЕ ОБЪЯВЛЕНИЕ</b>\n\n'
+    all_targets = recipients + [cid for cid in bound_chats if cid not in recipients]
+    if not all_targets and not vk_recipients:
+        bot.send_message(
+            message.chat.id,
+            f'⚠️ Получатели не найдены: {esc(target_label)}.\nРассылка не отправлена.',
+            parse_mode='HTML',
+        )
+        return
+
+    is_starosta_bc = target in ('starostas', 'starosta_one')
+    header = (
+        '📢 <b>ВАЖНОЕ ОБЪЯВЛЕНИЕ ДЛЯ СТАРОСТ</b>\n\n'
+        if is_starosta_bc else '📢 <b>ВАЖНОЕ ОБЪЯВЛЕНИЕ</b>\n\n'
+    )
     formatted_text = header + esc(raw_text) if raw_text else header.strip()
 
     text_chunks = None if photo_id else split_long_html_message(formatted_text, max_len=3900)
@@ -1664,7 +1949,8 @@ def process_broadcast_content(message, payload):
                 enqueue_message(u_id, ch, parse_mode='HTML')
 
     if vk_recipients:
-        vk_bc_text = f'📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ\n\n{raw_text}' if raw_text else '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ'
+        vk_header = '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ ДЛЯ СТАРОСТ' if is_starosta_bc else '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ'
+        vk_bc_text = f'{vk_header}\n\n{raw_text}' if raw_text else vk_header
         for vk_uid in vk_recipients:
             core.enqueue_vk_message(vk_uid, vk_bc_text)
 
@@ -2197,7 +2483,7 @@ def show_active_changes(message):
 
 @bot.callback_query_handler(
     func=lambda call: call.data in ('repl_back_date', 'del_back_date', 'repl_datemanual', 'del_datemanual')
-    or call.data.startswith(('spec_', 'docx_', 'bc_target_', 'bc_group_', 'bc_grp_', 'repl_date_', 'del_date_', 'repl_pair_', 'del_pair_', 'rev_repl_', 'rev_canc_', 'adm_reply_'))
+    or call.data.startswith(('spec_', 'docx_', 'bc_target_', 'bc_group_', 'bc_grp_', 'bc_starosta_', 'bc_star_', 'repl_date_', 'del_date_', 'repl_pair_', 'del_pair_', 'rev_repl_', 'rev_canc_', 'adm_reply_'))
 )
 def handle_admin_and_replacements_callbacks(call):
     sync_username(call.from_user)
@@ -2443,6 +2729,60 @@ def handle_admin_and_replacements_callbacks(call):
         open_special_group_menu(chat_id, call.from_user, msg_id)
         return
 
+    if data == 'spec_session_all_ask':
+        if not is_admin_user(call.from_user):
+            return
+        enabled_cnt, total_groups, _groups = get_session_mode_all_stats()
+        turn_on = not (total_groups > 0 and enabled_cnt >= total_groups)
+        if turn_on:
+            title_txt = '🎓 <b>ВКЛЮЧИТЬ РЕЖИМ СЕССИИ У ВСЕХ?</b>'
+            body_txt = (
+                f'Режим сессии будет включён для <b>всех групп</b> ({total_groups} '
+                f'{_plural_ru(total_groups, "группа", "группы", "групп")}).\n'
+                'У всех студентов и старост обновится нижнее меню (вместо «Сегодня / Завтра / Неделя» '
+                'появится кнопка «🎓 Сессия») и придёт уведомление.'
+            )
+            confirm_lbl = '✅ Да, включить у всех'
+            confirm_cb = 'spec_session_all_apply_1'
+        else:
+            title_txt = '📅 <b>ВЫКЛЮЧИТЬ РЕЖИМ СЕССИИ У ВСЕХ?</b>'
+            body_txt = (
+                f'Режим сессии сейчас включён у всех групп ({enabled_cnt}/{total_groups}).\n'
+                'Выключить его для всех? Меню пользователей вернётся к обычному расписанию пар.'
+            )
+            confirm_lbl = '✅ Да, выключить у всех'
+            confirm_cb = 'spec_session_all_apply_0'
+        markup = InlineKeyboardMarkup(row_width=1)
+        markup.add(
+            InlineKeyboardButton(confirm_lbl, callback_data=confirm_cb),
+            InlineKeyboardButton('❌ Отмена', callback_data='spec_back'),
+        )
+        safe_edit_message_text(f'{title_txt}\n\n{body_txt}', chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
+        return
+
+    if data in ('spec_session_all_apply_1', 'spec_session_all_apply_0'):
+        if not is_admin_user(call.from_user):
+            return
+        new_enabled = data.endswith('_1')
+        groups_cnt, tg_cnt, vk_cnt = set_session_mode_all(new_enabled, notify=True)
+        status_txt = 'ВКЛЮЧЁН' if new_enabled else 'ВЫКЛЮЧЕН'
+        res_markup = InlineKeyboardMarkup(row_width=1)
+        res_markup.add(
+            InlineKeyboardButton('🔙 В спецвозможности', callback_data='spec_back'),
+        )
+        safe_edit_message_text(
+            f'✅ <b>РЕЖИМ СЕССИИ {status_txt} У ВСЕХ ГРУПП!</b>\n\n'
+            f'🎓 <b>Групп обновлено:</b> {groups_cnt}\n'
+            f'📱 <b>Telegram-пользователей уведомлено:</b> {tg_cnt}\n'
+            f'🔵 <b>VK-пользователей уведомлено:</b> {vk_cnt}\n\n'
+            f'<i>Нижнее меню у пользователей обновлено под новый режим.</i>',
+            chat_id,
+            msg_id,
+            reply_markup=res_markup,
+            parse_mode='HTML',
+        )
+        return
+
     if data == 'spec_stats':
         send_stats_panel(chat_id, call.from_user, tab='overview', message_id=msg_id)
         return
@@ -2501,7 +2841,7 @@ def handle_admin_and_replacements_callbacks(call):
             '🎓 <b>ЗАГРУЗКА РАСПИСАНИЯ СЕССИИ (.DOCX / .DOC)</b>\n\n'
             'Просто отправь файл сессии от деканата в этот чат как обычный документ.\n\n'
             '• Бот сам поймёт по заголовку и столбцу «Дата проведения», что это сессия.\n'
-            '• Распознает экзамены, консультации, зачёты, аудитории, преподавателей и время из подвала документа (14:00 будни / 10:00 суббота / 08:00 экзамен).\n'
+            '• Распознает экзамены, зачёты, консультации (включая столбцы «Дата консультации» / «Время консультации» и подписи в ячейках), аудитории, преподавателей и время из подвала документа (14:00 будни / 10:00 суббота / 08:00 экзамен).\n'
             '• Перед сохранением покажет список групп и даст выбрать факультет.\n'
             '• Обновятся только группы из загруженного файла — остальные группы и факультеты не затронутся.\n\n'
             '<i>Важно: не находись в этот момент на шаге добавления ДЗ.</i>',
@@ -2687,6 +3027,90 @@ def handle_admin_and_replacements_callbacks(call):
             f'📣 <b>Аудитория:</b> {esc(grp_name)} [{esc(get_faculty_short(fac_code))}]\n'
             f'<i>(также отправится в привязанную беседу группы, если она есть)</i>\n\n'
             f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'<i>Для отмены напиши «Отмена».</i>',
+            chat_id,
+            msg_id,
+            parse_mode='HTML',
+        )
+        return
+
+    if data == 'bc_starosta_noop':
+        return
+
+    if data.startswith('bc_starosta_pick_'):
+        if not is_admin_user(call.from_user):
+            return
+        clear_user_state(user_id)
+        page_raw = data.replace('bc_starosta_pick_', '')
+        page_num = int(page_raw) if page_raw.isdigit() else 0
+        show_broadcast_starostas_list(chat_id, msg_id, page=page_num)
+        return
+
+    if data.startswith('bc_star_pick_'):
+        if not is_admin_user(call.from_user):
+            return
+        rest = data.replace('bc_star_pick_', '')
+        platform, _, id_raw = rest.partition('_')
+        if platform not in ('tg', 'vk') or not id_raw.isdigit():
+            return
+        target_id = int(id_raw)
+        chosen = next(
+            (st for st in _get_broadcast_starostas() if st['platform'] == platform and st['id'] == target_id),
+            None,
+        )
+        if not chosen:
+            err_kb = InlineKeyboardMarkup()
+            err_kb.add(InlineKeyboardButton('🔙 К списку старост', callback_data='bc_starosta_pick_0'))
+            safe_edit_message_text(
+                '⚠️ Староста не найден (возможно, роль снята). Обнови список.',
+                chat_id,
+                msg_id,
+                reply_markup=err_kb,
+            )
+            return
+        clear_user_state(user_id)
+        set_user_state(user_id, 'awaiting_broadcast', {
+            'target': 'starosta_one',
+            'platform': platform,
+            'target_id': target_id,
+            'display': chosen['label'],
+        })
+        pick_kb = InlineKeyboardMarkup()
+        pick_kb.add(InlineKeyboardButton('🔙 Выбрать другого', callback_data='bc_starosta_pick_0'))
+        safe_edit_message_text(
+            f'📣 <b>Аудитория:</b> {esc(chosen["label"])}\n'
+            f'<i>Сообщение получит только этот староста ({("VK" if platform == "vk" else "Telegram")}).</i>\n\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'<i>Для отмены напиши «Отмена».</i>',
+            chat_id,
+            msg_id,
+            reply_markup=pick_kb,
+            parse_mode='HTML',
+        )
+        return
+
+    if data == 'bc_target_starostas':
+        if not is_admin_user(call.from_user):
+            return
+        clear_user_state(user_id)
+        starostas_cnt = len(_get_broadcast_starostas())
+        if starostas_cnt == 0:
+            empty_kb = InlineKeyboardMarkup()
+            empty_kb.add(InlineKeyboardButton('🔙 Назад', callback_data='spec_broadcast'))
+            safe_edit_message_text(
+                '👑 <b>Старостам всех групп</b>\n\n'
+                '✨ <i>Старосты пока не назначены. Назначь их командой /starosta.</i>',
+                chat_id,
+                msg_id,
+                reply_markup=empty_kb,
+                parse_mode='HTML',
+            )
+            return
+        set_user_state(user_id, 'awaiting_broadcast', {'target': 'starostas'})
+        safe_edit_message_text(
+            f'📣 <b>Аудитория:</b> все старосты групп (<b>{starostas_cnt}</b> чел.)\n\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'<i>Старосты получат сообщение и в Telegram, и во ВКонтакте.</i>\n'
             f'<i>Для отмены напиши «Отмена».</i>',
             chat_id,
             msg_id,
@@ -2935,6 +3359,7 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
         rows = cursor.fetchall()
 
     upcoming = []
+    passed = []
     total_valid = 0
     passed_cnt = 0
     for r in rows:
@@ -2946,8 +3371,10 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
         if d_obj >= today:
             upcoming.append((d_obj, r))
         else:
+            passed.append((d_obj, r))
             passed_cnt += 1
     upcoming.sort(key=lambda x: (x[0], normalize_hhmm_time(x[1][2]) or '99:99', x[1][0]))
+    passed.sort(key=lambda x: (x[0], normalize_hhmm_time(x[1][2]) or '99:99', x[1][0]), reverse=True)
 
     prog_line = ''
     if total_valid > 0:
@@ -2975,7 +3402,13 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
             if teacher:
                 meta_parts.append(f'👤 {esc(teacher)}')
             meta_line = f'\n   {" · ".join(meta_parts)}' if meta_parts else ''
-            icon = '📝' if 'зач' in str(ex_type or '').lower() else '🎯'
+            ex_type_low = str(ex_type or '').lower()
+            if 'консульт' in ex_type_low or 'конс.' in ex_type_low:
+                icon = '💬'
+            elif 'зач' in ex_type_low or 'курс' in ex_type_low:
+                icon = '📝'
+            else:
+                icon = '🎯'
             text += (
                 f'{icon} <b>{esc(ex_date)}</b>{time_part} <i>({left_lbl})</i>\n'
                 f'   📘 <b>{esc(subj)}</b> <i>({esc(ex_type or "Экзамен")})</i>'
@@ -2988,6 +3421,25 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
                         callback_data=f'sess_del_{ex_id}',
                     )
                 )
+
+    if passed:
+        text += f'\n📜 <b>ПРОШЕДШИЕ</b> <i>({passed_cnt})</i>\n<blockquote expandable>'
+        for d_obj, (ex_id, ex_date, ex_time, subj, ex_type, teacher, room) in passed[:10]:
+            tp_low = str(ex_type or '').lower()
+            if 'консульт' in tp_low or 'конс.' in tp_low:
+                p_icon = '💬'
+            elif 'зач' in tp_low or 'курс' in tp_low:
+                p_icon = '📝'
+            else:
+                p_icon = '🎯'
+            p_time = f' • <code>{esc(ex_time)}</code>' if ex_time else ''
+            text += (
+                f'{p_icon} {esc(ex_date)}{p_time} — <b>{esc(subj)}</b> '
+                f'<i>({esc(ex_type or "Экзамен")})</i>\n'
+            )
+        if len(passed) > 10:
+            text += f'<i>…и ещё {len(passed) - 10}</i>\n'
+        text += '</blockquote>\n'
 
     if can_edit:
         markup.add(InlineKeyboardButton('➕ Добавить экзамен / зачёт', callback_data='sess_add'))

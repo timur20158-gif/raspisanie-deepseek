@@ -1158,13 +1158,17 @@ def _run_scheduled_mailing(day_offset, greeting_line, day_label_genitive, sub_co
             for ex_t, ex_s, ex_tp, ex_r, ex_tch in ex_rows:
                 t_p = f' • {ex_t}' if ex_t else ''
                 meta = ' · '.join(x for x in [ex_r, ex_tch] if x)
-                lines.append(f'🎯 {ex_s} ({ex_tp or "Экзамен"}){t_p}' + (f' — {meta}' if meta else ''))
+                tp_low = str(ex_tp or '').lower()
+                ex_icon = '💬' if ('консульт' in tp_low or 'конс.' in tp_low) else ('📝' if 'зач' in tp_low else '🎯')
+                lines.append(f'{ex_icon} {ex_s} ({ex_tp or "Экзамен"}){t_p}' + (f' — {meta}' if meta else ''))
             return '\n'.join(lines)
         lines = [f'🎓 <b>НАПОМИНАНИЕ О СЕССИИ ({day_lbl}, {d_q})</b>', f'<blockquote>📚 {esc(g_name)}</blockquote>', '']
         for ex_t, ex_s, ex_tp, ex_r, ex_tch in ex_rows:
             t_p = f' • <code>{esc(ex_t)}</code>' if ex_t else ''
             meta = ' · '.join(esc(x) for x in [ex_r, ex_tch] if x)
-            lines.append(f'🎯 <b>{esc(ex_s)}</b> <i>({esc(ex_tp or "Экзамен")})</i>{t_p}' + (f'\n   📍 {meta}' if meta else ''))
+            tp_low = str(ex_tp or '').lower()
+            ex_icon = '💬' if ('консульт' in tp_low or 'конс.' in tp_low) else ('📝' if 'зач' in tp_low else '🎯')
+            lines.append(f'{ex_icon} <b>{esc(ex_s)}</b> <i>({esc(ex_tp or "Экзамен")})</i>{t_p}' + (f'\n   📍 {meta}' if meta else ''))
         return '\n'.join(lines)
 
     three_days_str = (now_local() + timedelta(days=3)).strftime('%d.%m.%Y')

@@ -1711,7 +1711,7 @@ def send_vk_session_view(vk, peer_id, user):
             upcoming.append((d_obj, r))
         else:
             passed_cnt += 1
-    upcoming.sort(key=lambda x: (x[0], x[1][2] or '99:99', x[1][0]))
+    upcoming.sort(key=lambda x: (x[0], normalize_hhmm_time(x[1][2]) or '99:99', x[1][0]))
 
     can_edit = user['is_starosta'] == 1 and (user['managed_group'] or group_name) == group_name
     lines = [f'🎓 РАСПИСАНИЕ СЕССИИ ({group_name})']
@@ -1734,7 +1734,13 @@ def send_vk_session_view(vk, peer_id, user):
             left_s = '🔴 СЕГОДНЯ' if delta == 0 else ('🟠 ЗАВТРА' if delta == 1 else f'через {delta} дн.')
             t_part = f' • {ex_time}' if ex_time else ''
             meta = ' · '.join(x for x in [room, teacher] if x)
-            icon = '📝' if ('зач' in str(ex_type or '').lower() or 'курс' in str(ex_type or '').lower()) else '🎯'
+            ex_type_low = str(ex_type or '').lower()
+            if 'консульт' in ex_type_low or 'конс.' in ex_type_low:
+                icon = '💬'
+            elif 'зач' in ex_type_low or 'курс' in ex_type_low:
+                icon = '📝'
+            else:
+                icon = '🎯'
             lines.append(f'{icon} {ex_date}{t_part} ({left_s})')
             lines.append(f'   📘 {subj} ({ex_type or "Экзамен"})' + (f' — {meta}' if meta else ''))
             if can_edit and btn_rows < 4:

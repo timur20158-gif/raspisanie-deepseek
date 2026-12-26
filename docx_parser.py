@@ -772,8 +772,77 @@ def parse_schedule_docx_file(docx_path, default_faculty='ЕМФ'):
 # ПАРСЕР РАСПИСАНИЯ ЭКЗАМЕНАЦИОННОЙ СЕССИИ (.DOCX / .DOC)
 # ==============================================================================
 SESSION_DATE_RE = re.compile(r'(\d{1,2}\.\d{1,2}\.(?:\d{4}|\d{2}))')
-SESSION_TYPE_RE = re.compile(r'\b(Консультация|Экзамен|Диф\.?\s*зач[её]т|Зач[её]т)\b', re.IGNORECASE)
+# Типы событий сессии: экзамен, зачёт, диф. зачёт, консультация (включая сокращение «конс.» и любые падежи)
+SESSION_TYPE_RE = re.compile(
+    r'(?<![а-яёa-z])(?:'
+    r'консультаци(?:я|и|ю|ей|й|ям|ями|ях)?'
+    r'|конс\.?(?![а-яёa-z])'
+    r'|экзамен(?:а|у|ом|е|ы|ов|ам|ами|ах)?'
+    r'|диф\.?\s*зач[её]т(?:а|у|ом|е|ы|ов|ам|ами|ах)?'
+    r'|зач[её]т(?:а|у|ом|е|ы|ов|ам|ами|ах)?'
+    r')(?![а-яёa-z])',
+    re.IGNORECASE,
+)
 SESSION_TIME_RE = re.compile(r'\b(\d{1,2}[:.]\d{2})\b')
+# Время ищем так, чтобы не принять дату «12.01.2027» за время «12:01»
+SESSION_TIME_SEARCH_RE = re.compile(r'(?<![\d.])(\d{1,2})\s*[:.]\s*(\d{2})(?![\d.])')
+
+
+def _find_time_in_text(text):
+    """Ищет первое корректное время ЧЧ:ММ в строке. Возвращает (HH:MM, match) или ('', None)."""
+    for m in SESSION_TIME_SEARCH_RE.finditer(str(text or '')):
+        h, mi = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return f'{h:02d}:{mi:02d}', m
+    return '', None
+
+
+def _classify_session_type(raw_type):
+    """Приводит тип события сессии из ячейки/подписи к единому виду."""
+    low = re.sub(r'\s+', ' ', str(raw_type or '')).strip().lower()
+    if not low:
+        return 'Экзамен'
+    if 'консульт' in low or re.search(r'(?<![а-яёa-z])конс\.?(?![а-яёa-z])', low):
+        return 'Консультация'
+    if 'диф' in low and 'зач' in low:
+        return 'Диф. зачёт'
+    if 'зач' in low:
+        if 'оценк' in low:
+            return 'Зачёт с оценкой'
+        return 'Зачёт'
+    if 'экзам' in low:
+        return 'Экзамен'
+    return _normalize_attestation_type(raw_type)
+
+
+def _parse_labeled_date_entries(text, default_type='Экзамен'):
+    """Разбирает строку с одной или несколькими датами и подписями типов:
+    «Консультация 10.01.2027 14:00, Экзамен 12.01.2027 08:00» -> список записей."""
+    raw = str(text or '')
+    date_matches = list(SESSION_DATE_RE.finditer(raw))
+    if not date_matches:
+        return []
+    type_matches = list(SESSION_TYPE_RE.finditer(raw))
+    results = []
+    for idx, dm in enumerate(date_matches):
+        ds = _normalize_session_date(dm.group(1))
+        if not ds:
+            continue
+        ex_type = default_type
+        if type_matches:
+            def _dist(tm):
+                return min(abs(tm.start() - dm.end()), abs(dm.start() - tm.end()))
+            best_t = min(type_matches, key=_dist)
+            ex_type = _classify_session_type(best_t.group(0))
+        seg_end = date_matches[idx + 1].start() if idx + 1 < len(date_matches) else len(raw)
+        seg = raw[dm.end():seg_end]
+        tm_val, _ = _find_time_in_text(seg)
+        if not tm_val:
+            prev_end = date_matches[idx - 1].end() if idx > 0 else 0
+            pre_seg = raw[max(prev_end, dm.start() - 14):dm.start()]
+            tm_val, _ = _find_time_in_text(pre_seg)
+        results.append({'date': ds, 'type': ex_type, 'time': tm_val})
+    return results
 
 
 def _normalize_session_date(raw_date_str):
@@ -796,12 +865,20 @@ def is_session_docx_file(docx_path):
     doc = docx.Document(docx_path)
     for p in doc.paragraphs[:25]:
         low = (p.text or '').lower()
-        if any(k in low for k in ('сесси', 'экзаменацион', 'график зачет', 'график зачёт', 'перечень зачет', 'перечень зачёт')):
+        if any(k in low for k in (
+            'сесси', 'экзаменацион', 'график зачет', 'график зачёт', 'перечень зачет', 'перечень зачёт',
+            'график консультац', 'расписание консультац', 'консультации к экзамен',
+        )):
             return True
     for tbl in doc.tables[:3]:
         for row in tbl.rows[:3]:
             row_txt = ' '.join((c.text or '').lower() for c in row.cells)
-            if 'дата проведения' in row_txt or 'форма аттестации' in row_txt or ('консультац' in row_txt and 'экзамен' in row_txt):
+            if (
+                'дата проведения' in row_txt
+                or 'форма аттестации' in row_txt
+                or ('консультац' in row_txt and ('экзамен' in row_txt or 'дата' in row_txt or 'время' in row_txt))
+                or ('конс.' in row_txt and ('экзамен' in row_txt or 'дата' in row_txt))
+            ):
                 return True
     return False
 
@@ -828,10 +905,29 @@ def _extract_session_default_times(doc):
     return cons_weekday, cons_saturday, exam_default
 
 
+def _clean_session_subject_prefix(raw_prefix):
+    """Извлекает название предмета из текста перед типом события («Математика (консультация) ...»)."""
+    s = str(raw_prefix or '')
+    s = re.sub(r'^\s*\d+[.)]\s*', '', s)
+    s = SESSION_TYPE_RE.sub(' ', s)
+    s = s.strip(' \t\r\n,.;:-–—(/\\')
+    s = re.sub(r'\s+', ' ', s)
+    if not s or not re.search(r'[А-Яа-яЁёA-Za-z]', s):
+        return ''
+    # Отбрасываем «префиксы», состоящие только из времени/кабинетов/групп
+    if re.search(r'\bауд\.?\b', s, re.IGNORECASE) or re.fullmatch(r'[\d\s.:/,\-–—]+', s):
+        return ''
+    return s
+
+
 def _parse_session_cell_entries(cell_text):
     """Разбирает ячейку таблицы сессии на список кортежей (exam_type, subject_name, teacher, room, explicit_time).
-    Поддерживает как одиночные записи, так и несколько записей (например, консультация + экзамен) в одной ячейке."""
-    raw = str(cell_text or '').strip()
+    Поддерживает как одиночные записи, так и несколько записей в одной ячейке:
+      «Консультация 14:00 ауд. 206 Иванов И.И. Экзамен 08:00 ауд. 301 Иванов И.И.»
+      «Математика (консультация) 14:00 ауд. 206 Иванов И.И.»
+      «Математика конс. 14:00 ... экзамен 08:00 ...»
+    """
+    raw = str(cell_text or '').replace('\r', '\n').strip()
     if not raw or raw in ('-', '—', '–'):
         return []
 
@@ -839,32 +935,22 @@ def _parse_session_cell_entries(cell_text):
     if not type_matches:
         return []
 
+    prefix_subject = _clean_session_subject_prefix(raw[:type_matches[0].start()])
+    last_subject = ''
     results = []
+
     for idx, m_type in enumerate(type_matches):
         seg_start = m_type.start()
         seg_end = type_matches[idx + 1].start() if idx + 1 < len(type_matches) else len(raw)
         chunk = raw[seg_start:seg_end].strip()
 
-        raw_type = m_type.group(1).strip().lower()
-        if 'консульт' in raw_type:
-            exam_type = 'Консультация'
-        elif 'диф' in raw_type:
-            exam_type = 'Диф. зачёт'
-        elif 'зач' in raw_type:
-            exam_type = 'Зачёт'
-        else:
-            exam_type = 'Экзамен'
+        exam_type = _classify_session_type(m_type.group(0))
+        cleaned = SESSION_TYPE_RE.sub('', chunk, count=1).strip()
+        cleaned = re.sub(r'\bауд\.?\s+ауд\.?\s*', 'ауд. ', cleaned, flags=re.IGNORECASE)
 
-        cleaned = re.sub(r'\bауд\.?\s+ауд\.?\s*', 'ауд. ', chunk, flags=re.IGNORECASE)
-        cleaned = SESSION_TYPE_RE.sub('', cleaned, count=1).strip()
-
-        explicit_time = ''
-        m_t = SESSION_TIME_RE.search(cleaned)
-        if m_t:
-            norm_t = normalize_hhmm_time(m_t.group(1))
-            if norm_t:
-                explicit_time = norm_t
-                cleaned = (cleaned[:m_t.start()] + ' ' + cleaned[m_t.end():]).strip()
+        explicit_time, m_t = _find_time_in_text(cleaned)
+        if m_t is not None:
+            cleaned = (cleaned[:m_t.start()] + ' ' + cleaned[m_t.end():]).strip()
 
         room = ''
         m_r = ROOM_RE.search(cleaned)
@@ -879,10 +965,23 @@ def _parse_session_cell_entries(cell_text):
             last_t = t_matches[-1]
             teacher = clean_teacher_str(last_t.group(0))
             subj = flat[:last_t.start()].strip(' ,;-–—/')
+            tail = flat[last_t.end():].strip(' ,;-–—/')
+            if not subj and tail:
+                subj = tail
         else:
             subj = flat
 
+        subj = re.sub(r'^[(\[]\s*', '', subj).strip(' )]')
+        subj = re.sub(r'^[\s.,;:/\-–—]+', '', subj).strip()
+        if not subj:
+            if idx == 0 and prefix_subject:
+                subj = prefix_subject
+            elif last_subject:
+                subj = last_subject
+        subj = re.sub(r'^[\s.,;:/\-–—]+', '', subj).strip()
+
         if subj:
+            last_subject = subj
             results.append((exam_type, subj, teacher, room, explicit_time))
 
     return results
@@ -943,15 +1042,18 @@ def _logical_row_unique_cells(row_tcs):
 
 def _parse_session_attestation_tables(doc, faculty_code):
     """
-    Парсит формат «График зачетов и экзаменов»:
+    Парсит формат «График зачетов и экзаменов» (и похожие таблицы сессии):
     - Перед таблицей в параграфах указаны «Направление ...» и «Направленность (профиль) ...».
     - Внутри таблицы столбцы: Наименование дисциплины | Форма аттестации | ... | Дата проведения | ФИО преподавателя.
+    - Поддерживает дополнительные столбцы «Дата консультации» / «Время консультации» / «Консультация»,
+      а также даты консультаций и экзаменов, записанные в одной ячейке с подписями.
     - Внутри таблицы встречаются строки-разделители курсов («1 курс», «3 курс», ...).
     """
     acad_years = _extract_academic_year_pair(doc)
     exams = []
     dir_lines = []
     dir_used_for_table = False
+    recent_paras = []
 
     p_tag = f'{W_NS}p'
     tbl_tag = f'{W_NS}tbl'
@@ -962,6 +1064,8 @@ def _parse_session_attestation_tables(doc, faculty_code):
             txt = re.sub(r'\s+', ' ', ''.join(el.text or '' for el in child.iter(t_tag))).strip()
             if not txt:
                 continue
+            recent_paras.append(txt)
+            recent_paras = recent_paras[-3:]
             low = txt.lower()
             is_dir = ('направлени' in low) or bool(re.match(r'^\d{2}\.\d{2}\.\d{2}\b', txt))
             is_prof = ('направленност' in low) or ('профил' in low)
@@ -981,50 +1085,112 @@ def _parse_session_attestation_tables(doc, faculty_code):
             tbl = docx.table.Table(child, doc)
             grid = build_logical_grid(tbl)
             if len(grid) < 2:
+                recent_paras = []
                 continue
 
-            header_idx = None
-            cols = {}
-            for r_idx in range(min(3, len(grid))):
-                row_vals = _logical_row_unique_cells(grid[r_idx])
-                found = {}
-                for c_idx, cell_txt in enumerate(row_vals):
-                    c_low = cell_txt.lower()
-                    if not c_low:
-                        continue
-                    if ('дисциплин' in c_low or 'предмет' in c_low) and 'subj' not in found:
-                        found['subj'] = c_idx
-                    elif ('форма' in c_low or 'аттестац' in c_low) and 'type' not in found:
-                        found['type'] = c_idx
-                    elif 'дата' in c_low and 'date' not in found:
-                        found['date'] = c_idx
-                    elif ('преподавател' in c_low or 'фио' in c_low) and 'teacher' not in found:
-                        found['teacher'] = c_idx
-                    elif 'время' in c_low and 'time' not in found:
-                        found['time'] = c_idx
-                    elif 'ауд' in c_low and 'room' not in found:
-                        found['room'] = c_idx
-                if 'subj' in found and 'date' in found:
-                    header_idx = r_idx
-                    cols = found
-                    break
+            table_context_low = ' '.join(recent_paras + dir_lines).lower()
 
-            if header_idx is None:
+            # --- Шапка таблицы: склеиваем 1–2 строки заголовка по столбцам сетки ---
+            header_labels = {}
+            header_end = -1
+            header_keywords = (
+                'консульт', 'конс.', 'экзамен', 'зач', 'дата', 'время',
+                'ауд', 'кабинет', 'преподавател', 'фио', 'дисциплин', 'предмет', 'форма',
+            )
+            for r_idx in range(min(4, len(grid))):
+                row = grid[r_idx]
+                uniq_texts = []
+                seen_txt = set()
+                for tc in row:
+                    if tc is None:
+                        continue
+                    t = re.sub(r'\s+', ' ', get_tc_clean_text(tc)).strip()
+                    if t and t not in seen_txt:
+                        seen_txt.add(t)
+                        uniq_texts.append(t)
+                if r_idx > 0:
+                    row_joined = ' '.join(uniq_texts)
+                    if len(uniq_texts) <= 1 and uniq_texts and re.match(r'^\d\s*курс\b', uniq_texts[0], re.IGNORECASE):
+                        break
+                    if SESSION_DATE_RE.search(row_joined):
+                        break
+                    if any(re.fullmatch(r'\d{1,2}', t) for t in uniq_texts):
+                        break
+                    if not any(k in row_joined.lower() for k in header_keywords):
+                        break
+                for c_idx, tc in enumerate(row):
+                    if tc is None:
+                        continue
+                    t = re.sub(r'\s+', ' ', get_tc_clean_text(tc)).strip()
+                    if not t:
+                        continue
+                    prev = header_labels.get(c_idx, '')
+                    if t not in prev:
+                        header_labels[c_idx] = (prev + ' ' + t).strip()
+                header_end = r_idx
+
+            if header_end < 0 or not header_labels:
+                recent_paras = []
+                continue
+
+            # --- Определяем назначение столбцов (с учётом нескольких колонок дат/консультаций) ---
+            subj_cols, type_cols, teacher_cols, room_cols, room_cons_cols = [], [], [], [], []
+            main_date_cols, cons_date_cols, main_time_cols, cons_time_cols = [], [], [], []
+            for c_idx in sorted(header_labels):
+                low = header_labels[c_idx].lower().strip()
+                if not low:
+                    continue
+                is_cons = ('консульт' in low) or bool(re.search(r'(?<![а-яёa-z])конс\.?(?![а-яёa-z])', low))
+                if 'дисциплин' in low or 'предмет' in low:
+                    if not is_cons:
+                        subj_cols.append(c_idx)
+                elif ('форма' in low or 'аттестац' in low) and not is_cons:
+                    type_cols.append(c_idx)
+                elif 'преподавател' in low or 'фио' in low or 'педагог' in low:
+                    teacher_cols.append(c_idx)
+                elif 'дата' in low:
+                    if is_cons:
+                        cons_date_cols.append(c_idx)
+                    else:
+                        main_date_cols.append(c_idx)
+                elif 'время' in low:
+                    if is_cons:
+                        cons_time_cols.append(c_idx)
+                    else:
+                        main_time_cols.append(c_idx)
+                elif 'ауд' in low or 'кабинет' in low or 'зал' in low:
+                    if is_cons:
+                        room_cons_cols.append(c_idx)
+                    else:
+                        room_cols.append(c_idx)
+                elif is_cons:
+                    cons_date_cols.append(c_idx)
+
+            if not subj_cols or (not main_date_cols and not cons_date_cols):
+                recent_paras = []
                 continue
 
             dir_used_for_table = True
             dir_context = ' '.join(dir_lines).strip()
             current_course = None
             current_group = None
+            # Если курс указан в заголовке перед таблицей (а не строкой-разделителем внутри)
+            m_ctx_crs = re.search(r'(\d)\s*курс', ' '.join(recent_paras + dir_lines), re.IGNORECASE)
+            if m_ctx_crs:
+                current_course = int(m_ctx_crs.group(1))
+                _, grp_title, _ = parse_column_header(f'{current_course} курс {dir_context}')
+                current_group = grp_title or f'{dir_context} ({current_course} курс)'
 
-            for r_idx in range(header_idx + 1, len(grid)):
-                row_vals = _logical_row_unique_cells(grid[r_idx])
+            for r_idx in range(header_end + 1, len(grid)):
+                row = grid[r_idx]
+                row_vals = _logical_row_unique_cells(row)
                 non_empty = [v for v in row_vals if v]
                 if not non_empty:
                     continue
 
-                if len(non_empty) == 1:
-                    m_crs = re.match(r'^(\d)\s*курс\b', non_empty[0], re.IGNORECASE)
+                unique_row_vals = list(dict.fromkeys(non_empty))
+                if len(unique_row_vals) == 1:
+                    m_crs = re.match(r'^(\d)\s*курс\b', unique_row_vals[0], re.IGNORECASE)
                     if m_crs:
                         current_course = int(m_crs.group(1))
                         _, grp_title, _ = parse_column_header(f'{current_course} курс {dir_context}')
@@ -1034,44 +1200,148 @@ def _parse_session_attestation_tables(doc, faculty_code):
                 if current_course is None or not current_group:
                     continue
 
-                def _cell_val(col_key):
-                    idx_c = cols.get(col_key)
-                    if idx_c is None or idx_c >= len(row_vals):
+                def _cell(c_idx):
+                    if c_idx is None or c_idx < 0 or c_idx >= len(row) or row[c_idx] is None:
                         return ''
-                    return row_vals[idx_c]
+                    return get_tc_clean_text(row[c_idx]).strip()
 
-                subj = _cell_val('subj')
-                date_raw = _cell_val('date')
-                m_date = SESSION_DATE_RE.search(date_raw)
-                if not subj or not m_date:
+                def _first_nonempty(cols, prefer_date=False):
+                    vals = []
+                    seen_v = set()
+                    for ci in cols:
+                        t = _cell(ci)
+                        if t and t not in seen_v:
+                            seen_v.add(t)
+                            vals.append(t)
+                    if prefer_date:
+                        for v in vals:
+                            if SESSION_DATE_RE.search(v):
+                                return v
+                        return ''
+                    return vals[0] if vals else ''
+
+                subj = ''
+                for ci in subj_cols:
+                    cand = re.sub(r'\s+', ' ', _cell(ci)).strip(' ,;')
+                    if cand and re.search(r'[А-Яа-яЁёA-Za-z]{2,}', cand) and not SESSION_DATE_RE.fullmatch(cand):
+                        subj = cand
+                        break
+                if not subj:
                     continue
 
-                date_str = _normalize_session_date(m_date.group(1))
-                if not date_str:
-                    continue
-                date_str = _fix_session_date_year(date_str, acad_years)
+                raw_type_cell = ' '.join(dict.fromkeys(t for t in (_cell(ci) for ci in type_cols) if t)).strip()
+                teacher = ''
+                for ci in teacher_cols:
+                    cand = clean_teacher_str(_cell(ci))
+                    if cand and not SESSION_DATE_RE.search(cand) and re.search(r'[А-Яа-яЁёA-Za-z]{2,}', cand):
+                        teacher = cand
+                        break
 
-                ex_type = _normalize_attestation_type(_cell_val('type'))
-                teacher = clean_teacher_str(_cell_val('teacher'))
-                room = normalize_room_str(_cell_val('room')) if 'room' in cols else ''
+                def _pick_room(cols):
+                    for ci in cols:
+                        cand = _cell(ci)
+                        if not cand:
+                            continue
+                        norm_r = normalize_room_str(cand)
+                        if norm_r and (
+                            ROOM_RE.search(cand)
+                            or re.search(r'(ауд|зал|каб)', cand, re.IGNORECASE)
+                            or not re.search(r'[А-Яа-яЁё]{3,}', cand)
+                        ):
+                            return norm_r
+                    return ''
 
-                ex_time = ''
-                if 'time' in cols:
-                    m_tm = SESSION_TIME_RE.search(_cell_val('time'))
-                    if m_tm:
-                        ex_time = normalize_hhmm_time(m_tm.group(1)) or ''
+                room_main = _pick_room(room_cols) if room_cols else ''
+                room_cons = _pick_room(room_cons_cols) if room_cons_cols else room_main
+                main_time_str = ''
+                if main_time_cols:
+                    main_time_str, _ = _find_time_in_text(_first_nonempty(main_time_cols))
+                cons_time_str = ''
+                if cons_time_cols:
+                    cons_time_str, _ = _find_time_in_text(_first_nonempty(cons_time_cols))
 
-                exams.append({
-                    'faculty': faculty_code,
-                    'course': current_course,
-                    'group': current_group,
-                    'exam_date': date_str,
-                    'exam_time': ex_time,
-                    'subject': subj,
-                    'exam_type': ex_type,
-                    'teacher': teacher,
-                    'room': room,
-                })
+                types_from_cell = [
+                    _classify_session_type(m.group(0)) for m in SESSION_TYPE_RE.finditer(raw_type_cell)
+                ]
+                distinct_types = list(dict.fromkeys(types_from_cell))
+                row_type_default = ''
+                if not type_cols:
+                    row_type_default = 'Консультация' if (
+                        'консультац' in table_context_low or (cons_date_cols and not main_date_cols)
+                    ) else 'Экзамен'
+
+                if len(distinct_types) > 1:
+                    main_type = distinct_types[0]
+                elif raw_type_cell:
+                    main_type = _normalize_attestation_type(raw_type_cell)
+                elif row_type_default:
+                    main_type = row_type_default
+                else:
+                    main_type = 'Консультация' if (cons_date_cols and not main_date_cols) else 'Экзамен'
+
+                emitted = []
+
+                # Даты основного события (экзамен / зачёт) — могут содержать и подписи консультаций
+                main_date_texts = []
+                for ci in main_date_cols:
+                    t = _cell(ci)
+                    if t and t not in main_date_texts:
+                        main_date_texts.append(t)
+                for txt in main_date_texts:
+                    if SESSION_TYPE_RE.search(txt):
+                        for ent in _parse_labeled_date_entries(txt, default_type=main_type):
+                            if not ent.get('date'):
+                                continue
+                            ent_room = room_cons if (ent['type'] == 'Консультация' and room_cons_cols) else room_main
+                            emitted.append({**ent, 'room': ent_room})
+                    else:
+                        for dm in SESSION_DATE_RE.finditer(txt):
+                            ds = _normalize_session_date(dm.group(1))
+                            if not ds:
+                                continue
+                            tm_val, _ = _find_time_in_text(txt[dm.end():dm.end() + 16])
+                            emitted.append({'date': ds, 'type': main_type, 'time': tm_val, 'room': room_main})
+
+                # Отдельные столбцы дат консультаций
+                cons_date_texts = []
+                for ci in cons_date_cols:
+                    t = _cell(ci)
+                    if t and t not in cons_date_texts:
+                        cons_date_texts.append(t)
+                for txt in cons_date_texts:
+                    for ent in _parse_labeled_date_entries(txt, default_type='Консультация'):
+                        if not ent.get('date'):
+                            continue
+                        emitted.append({**ent, 'room': room_cons})
+
+                # Время из отдельных столбцов, если в ячейке с датой его не было
+                for ent in emitted:
+                    if not ent.get('time'):
+                        if ent['type'] == 'Консультация':
+                            ent['time'] = cons_time_str or (main_time_str if not main_date_cols else '')
+                        else:
+                            ent['time'] = main_time_str or (cons_time_str if not cons_date_cols else '')
+
+                seen_emit = set()
+                for ent in emitted:
+                    date_str = _fix_session_date_year(ent['date'], acad_years)
+                    emit_key = (date_str, ent['type'], ent.get('time') or '')
+                    if emit_key in seen_emit:
+                        continue
+                    seen_emit.add(emit_key)
+                    exams.append({
+                        'faculty': faculty_code,
+                        'course': current_course,
+                        'group': current_group,
+                        'exam_date': date_str,
+                        'exam_time': ent.get('time') or '',
+                        'subject': subj,
+                        'exam_type': ent['type'],
+                        'teacher': teacher,
+                        'room': ent.get('room') or '',
+                    })
+
+            recent_paras = []
 
     return exams
 
