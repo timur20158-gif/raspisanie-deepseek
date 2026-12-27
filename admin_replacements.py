@@ -4619,35 +4619,50 @@ def _format_days_left_label(exam_date_obj, today_date):
     return f'через {delta} дн.'
 
 
-def build_session_view(group_name, faculty_code=None, can_edit=False):
+def _session_type_icon(ex_type):
+    tp_low = str(ex_type or '').lower()
+    if 'консульт' in tp_low or 'конс.' in tp_low:
+        return '💬'
+    if 'зач' in tp_low or 'курс' in tp_low:
+        return '📝'
+    return '🎯'
+
+
+def _is_consultation_event(ex_type):
+    tp_low = str(ex_type or '').lower()
+    return 'консульт' in tp_low or 'конс.' in tp_low
+
+
+def _load_session_events(group_name, faculty_code=None):
     eff_fac = faculty_code or infer_faculty_by_group(group_name)
-    today = now_local().date()
     with db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
+        rows = conn.execute(
             'SELECT id, exam_date, exam_time, subject_name, exam_type, teacher, room '
             'FROM session_exams WHERE (faculty = ? OR faculty = "") AND group_name = ?',
             (eff_fac, group_name),
-        )
-        rows = cursor.fetchall()
-
-    upcoming = []
-    passed = []
-    total_valid = 0
-    passed_cnt = 0
+        ).fetchall()
+    today = now_local().date()
+    parsed = []
     for r in rows:
         try:
             d_obj = datetime.strptime(r[1], '%d.%m.%Y').date()
         except ValueError:
             continue
-        total_valid += 1
-        if d_obj >= today:
-            upcoming.append((d_obj, r))
-        else:
-            passed.append((d_obj, r))
-            passed_cnt += 1
+        parsed.append((d_obj, r))
+    upcoming = [x for x in parsed if x[0] >= today]
+    passed = [x for x in parsed if x[0] < today]
     upcoming.sort(key=lambda x: (x[0], normalize_hhmm_time(x[1][2]) or '99:99', x[1][0]))
     passed.sort(key=lambda x: (x[0], normalize_hhmm_time(x[1][2]) or '99:99', x[1][0]), reverse=True)
+    return upcoming, passed, today
+
+
+def build_session_view(group_name, faculty_code=None, can_edit=False):
+    upcoming, passed, today = _load_session_events(group_name, faculty_code)
+    total_valid = len(upcoming) + len(passed)
+    passed_cnt = len(passed)
+
+    exams_up = [x for x in upcoming if not _is_consultation_event(x[1][4])]
+    cons_up = [x for x in upcoming if _is_consultation_event(x[1][4])]
 
     prog_line = ''
     if total_valid > 0:
@@ -4655,9 +4670,15 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
         prog_line = f'\n🐾 <b>Прогресс:</b> <code>{bar}</code> <i>(позади {passed_cnt} из {total_valid})</i>'
 
     text = (
-        f'🎓 <b>РАСПИСАНИЕ СЕССИИ</b>\n'
-        f'<blockquote>📚 <b>Группа:</b> {esc(group_name)}{prog_line}</blockquote>\n\n'
+        '🎓 <b>РАСПИСАНИЕ СЕССИИ</b>\n'
+        f'<blockquote>📚 <b>Группа:</b> {esc(group_name)}{prog_line}'
     )
+    if upcoming:
+        text += (
+            f'\n🎯 <b>Экзамены и зачёты:</b> {len(exams_up)} • '
+            f'💬 <b>Консультации:</b> {len(cons_up)}'
+        )
+    text += '</blockquote>\n\n'
     markup = InlineKeyboardMarkup(row_width=1)
 
     if not upcoming:
@@ -4675,36 +4696,17 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
             if teacher:
                 meta_parts.append(f'👤 {esc(teacher)}')
             meta_line = f'\n   {" · ".join(meta_parts)}' if meta_parts else ''
-            ex_type_low = str(ex_type or '').lower()
-            if 'консульт' in ex_type_low or 'конс.' in ex_type_low:
-                icon = '💬'
-            elif 'зач' in ex_type_low or 'курс' in ex_type_low:
-                icon = '📝'
-            else:
-                icon = '🎯'
+            icon = _session_type_icon(ex_type)
             text += (
                 f'{icon} <b>{esc(ex_date)}</b>{time_part} <i>({left_lbl})</i>\n'
                 f'   📘 <b>{esc(subj)}</b> <i>({esc(ex_type or "Экзамен")})</i>'
                 f'{meta_line}\n\n'
             )
-            if can_edit:
-                markup.add(
-                    InlineKeyboardButton(
-                        f'🗑 Удалить: {ex_date[:5]} {short_text(subj, 20)}',
-                        callback_data=f'sess_del_{ex_id}',
-                    )
-                )
 
     if passed:
         text += f'\n📜 <b>ПРОШЕДШИЕ</b> <i>({passed_cnt})</i>\n<blockquote expandable>'
         for d_obj, (ex_id, ex_date, ex_time, subj, ex_type, teacher, room) in passed[:10]:
-            tp_low = str(ex_type or '').lower()
-            if 'консульт' in tp_low or 'конс.' in tp_low:
-                p_icon = '💬'
-            elif 'зач' in tp_low or 'курс' in tp_low:
-                p_icon = '📝'
-            else:
-                p_icon = '🎯'
+            p_icon = _session_type_icon(ex_type)
             p_time = f' • <code>{esc(ex_time)}</code>' if ex_time else ''
             text += (
                 f'{p_icon} {esc(ex_date)}{p_time} — <b>{esc(subj)}</b> '
@@ -4715,11 +4717,139 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
         text += '</blockquote>\n'
 
     if can_edit:
-        markup.add(InlineKeyboardButton('➕ Добавить экзамен / зачёт', callback_data='sess_add'))
+        markup.row(
+            InlineKeyboardButton('➕ Добавить', callback_data='sess_add'),
+            InlineKeyboardButton('🗂 Управление сессией', callback_data='sess_manage_exams_0'),
+        )
     if upcoming:
         markup.add(InlineKeyboardButton('📲 В календарь (.ics)', callback_data='sess_export_ics'))
     markup.add(InlineKeyboardButton('🔄 Обновить', callback_data='sess_refresh'))
     return text.strip(), markup
+
+
+def build_session_manage_view(group_name, faculty_code=None, tab='exams', page=0):
+    """Отдельная страница управления сессией: вкладки «Экзамены и зачёты» / «Консультации»."""
+    upcoming, passed, today = _load_session_events(group_name, faculty_code)
+    all_items = upcoming + passed
+    exams_list = [x for x in all_items if not _is_consultation_event(x[1][4])]
+    cons_list = [x for x in all_items if _is_consultation_event(x[1][4])]
+    if str(tab).startswith('cons'):
+        tab = 'consult'
+        items = cons_list
+        tab_title = '💬 Консультации'
+    else:
+        tab = 'exams'
+        items = exams_list
+        tab_title = '🎯 Экзамены и зачёты'
+
+    per_page = 8
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    try:
+        page = max(0, min(int(page), total_pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    chunk = items[page * per_page:(page + 1) * per_page]
+
+    text = (
+        '⚙️ <b>УПРАВЛЕНИЕ СЕССИЕЙ</b>\n'
+        f'<blockquote>📚 <b>Группа:</b> {esc(group_name)}\n'
+        f'🎯 Экзамены и зачёты: <b>{len(exams_list)}</b> • 💬 Консультации: <b>{len(cons_list)}</b></blockquote>\n\n'
+        f'📂 <b>{tab_title}</b>'
+        + (f' • стр. {page + 1}/{total_pages}' if total_pages > 1 else '')
+        + '\n'
+    )
+    if not chunk:
+        text += (
+            '\n✨ <i>В этом разделе пока нет записей. Нажми «Добавить», чтобы создать.</i>'
+            if tab == 'consult' else
+            '\n✨ <i>Экзамены и зачёты пока не добавлены. Нажми «Добавить», чтобы создать.</i>'
+        )
+    else:
+        text += '\n<i>Нажми на запись, чтобы удалить её. Подтверждение — на следующем шаге.</i>'
+        for d_obj, (ex_id, ex_date, ex_time, subj, ex_type, teacher, room) in chunk:
+            left_lbl = _format_days_left_label(d_obj, today)
+            time_part = f' • {esc(ex_time)}' if ex_time else ''
+            text += (
+                f'\n• <b>{esc(ex_date)}</b>{time_part} <i>({left_lbl})</i>\n'
+                f'   {esc(short_text(subj, 42))} <i>({esc(ex_type or "Экзамен")})</i>'
+            )
+        text += '\n'
+
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        InlineKeyboardButton(
+            '• 🎯 Экзамены и зачёты •' if tab == 'exams' else '🎯 Экзамены и зачёты',
+            callback_data='sess_manage_exams_0',
+        ),
+        InlineKeyboardButton(
+            '• 💬 Консультации •' if tab == 'consult' else '💬 Консультации',
+            callback_data='sess_manage_consult_0',
+        ),
+    )
+    for d_obj, (ex_id, ex_date, ex_time, subj, ex_type, teacher, room) in chunk:
+        label = f'🗑 {ex_date[:5]} • {short_text(subj, 24)}'
+        markup.add(InlineKeyboardButton(label, callback_data=f'sess_delask_{ex_id}_{tab}_{page}'))
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton('⬅️ Назад', callback_data=f'sess_manage_{tab}_{page - 1}'))
+        nav_row.append(InlineKeyboardButton(f'{page + 1}/{total_pages}', callback_data='sess_noop'))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton('Ещё ➡️', callback_data=f'sess_manage_{tab}_{page + 1}'))
+        markup.row(*nav_row)
+    if tab == 'consult':
+        markup.row(
+            InlineKeyboardButton('➕ Консультация', callback_data='sess_type_Консультация'),
+            InlineKeyboardButton('➕ Экзамен / зачёт', callback_data='sess_add'),
+        )
+    else:
+        markup.row(
+            InlineKeyboardButton('➕ Экзамен / зачёт', callback_data='sess_add'),
+            InlineKeyboardButton('➕ Консультация', callback_data='sess_type_Консультация'),
+        )
+    markup.row(
+        InlineKeyboardButton('🔄 Обновить', callback_data=f'sess_manage_{tab}_{page}'),
+        InlineKeyboardButton('🔙 К сессии', callback_data='sess_refresh'),
+    )
+    return text.strip(), markup
+
+
+def build_session_delete_confirm_view(group_name, faculty_code, ex_id, tab='exams', page=0):
+    eff_fac = faculty_code or infer_faculty_by_group(group_name)
+    with db_connection() as conn:
+        row = conn.execute(
+            'SELECT id, exam_date, exam_time, subject_name, exam_type, teacher, room '
+            'FROM session_exams WHERE id = ? AND (faculty = ? OR faculty = "") AND group_name = ?',
+            (int(ex_id), eff_fac, group_name),
+        ).fetchone()
+    if not row:
+        return None, None
+    _id, ex_date, ex_time, subj, ex_type, teacher, room = row
+    tp_low = str(ex_type or '').lower()
+    tab_norm = 'consult' if ('консульт' in tp_low or 'конс.' in tp_low) else 'exams'
+    try:
+        page_i = max(0, int(page))
+    except (TypeError, ValueError):
+        page_i = 0
+    time_part = f' • <code>{esc(ex_time)}</code>' if ex_time else ''
+    meta_parts = []
+    if room:
+        meta_parts.append(f'📍 {esc(room)}')
+    if teacher:
+        meta_parts.append(f'👤 {esc(teacher)}')
+    meta_line = f'\n{" · ".join(meta_parts)}' if meta_parts else ''
+    text = (
+        '🗑 <b>УДАЛИТЬ ЗАПИСЬ СЕССИИ?</b>\n\n'
+        f'<blockquote>{_session_type_icon(ex_type)} <b>{esc(ex_date)}</b>{time_part}\n'
+        f'📘 <b>{esc(subj)}</b> <i>({esc(ex_type or "Экзамен")})</i>{meta_line}</blockquote>\n\n'
+        '<i>Запись исчезнет из расписания сессии у всей группы.</i>'
+    )
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        InlineKeyboardButton('🗑 Да, удалить', callback_data=f'sess_del_{int(ex_id)}_{tab_norm}_{page_i}'),
+        InlineKeyboardButton('↩️ Отмена', callback_data=f'sess_manage_{tab_norm}_{page_i}'),
+    )
+    return text, markup
 
 
 def build_session_ics_bytes(group_name, faculty_code=None):
@@ -4987,8 +5117,8 @@ def process_session_exam_input(message, payload):
 
 
 @bot.callback_query_handler(
-    func=lambda call: call.data in ('sess_add', 'sess_refresh', 'sess_export_ics', 'sess_time_skip', 'sess_extra_skip')
-    or call.data.startswith(('sess_del_', 'sess_type_', 'sess_subj_', 'sess_date_', 'sess_time_'))
+    func=lambda call: call.data in ('sess_add', 'sess_refresh', 'sess_export_ics', 'sess_time_skip', 'sess_extra_skip', 'sess_noop')
+    or call.data.startswith(('sess_del_', 'sess_delask_', 'sess_manage_', 'sess_type_', 'sess_subj_', 'sess_date_', 'sess_time_'))
 )
 def handle_session_callbacks(call):
     sync_username(call.from_user)
@@ -5007,6 +5137,9 @@ def handle_session_callbacks(call):
     can_edit = is_admin_user(call.from_user) or (
         is_user_starosta(call.from_user) and (get_managed_context(call.from_user)[1] == user[1])
     )
+
+    if data == 'sess_noop':
+        return
 
     if data == 'sess_refresh':
         text, markup = build_session_view(user[1], faculty_code=user[7], can_edit=can_edit)
@@ -5029,6 +5162,42 @@ def handle_session_callbacks(call):
         return
 
     if not can_edit:
+        return
+
+    if data.startswith('sess_manage_'):
+        parts = data.replace('sess_manage_', '').split('_')
+        tab = parts[0] if parts else 'exams'
+        try:
+            page_num = int(parts[1]) if len(parts) > 1 else 0
+        except ValueError:
+            page_num = 0
+        text, markup = build_session_manage_view(user[1], faculty_code=user[7], tab=tab, page=page_num)
+        safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
+        return
+
+    if data.startswith('sess_delask_'):
+        parts = data.replace('sess_delask_', '').split('_')
+        if not parts or not parts[0].isdigit():
+            return
+        ex_id = int(parts[0])
+        tab = parts[1] if len(parts) > 1 else 'exams'
+        try:
+            page_num = int(parts[2]) if len(parts) > 2 else 0
+        except ValueError:
+            page_num = 0
+        text, markup = build_session_delete_confirm_view(user[1], user[7], ex_id, tab=tab, page=page_num)
+        if not text:
+            safe_edit_message_text(
+                '⚠️ Запись уже удалена.',
+                chat_id,
+                msg_id,
+                reply_markup=InlineKeyboardMarkup().add(
+                    InlineKeyboardButton('🔙 К управлению', callback_data=f'sess_manage_{tab}_{page_num}')
+                ),
+                parse_mode='HTML',
+            )
+            return
+        safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
         return
 
     if data == 'sess_add':
@@ -5134,13 +5303,24 @@ def handle_session_callbacks(call):
         return
 
     if data.startswith('sess_del_'):
-        ex_id = int(data.replace('sess_del_', ''))
+        rest = data.replace('sess_del_', '').split('_')
+        if not rest or not rest[0].isdigit():
+            return
+        ex_id = int(rest[0])
+        back_tab = rest[1] if len(rest) > 1 and rest[1] in ('exams', 'consult') else None
+        try:
+            back_page = int(rest[2]) if len(rest) > 2 else 0
+        except ValueError:
+            back_page = 0
         eff_fac = user[7] or infer_faculty_by_group(user[1])
         with db_connection() as conn:
             conn.execute(
                 'DELETE FROM session_exams WHERE id = ? AND (faculty = ? OR faculty = "") AND group_name = ?',
                 (ex_id, eff_fac, user[1]),
             )
-        text, markup = build_session_view(user[1], faculty_code=user[7], can_edit=can_edit)
+        if back_tab:
+            text, markup = build_session_manage_view(user[1], faculty_code=user[7], tab=back_tab, page=back_page)
+        else:
+            text, markup = build_session_view(user[1], faculty_code=user[7], can_edit=can_edit)
         safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
         return

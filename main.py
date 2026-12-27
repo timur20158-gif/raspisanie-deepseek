@@ -60,6 +60,7 @@ from core import (
     start_onboarding,
     sync_admin_personal_commands,
     sync_username,
+    update_html_view,
 )
 
 # Импортируем модули с хендлерами ДО регистрации fsm_message_router,
@@ -113,6 +114,42 @@ from schedule_search import (
 )
 
 
+def _get_mailing_summary(user_id):
+    sub_m, sub_e = get_user_mailing_prefs(user_id)
+    if sub_m and sub_e:
+        short = 'утро и вечер'
+        full = 'утро (07:00) и вечер (18:00)'
+    elif sub_m:
+        short = 'только утро'
+        full = 'только утро (07:00)'
+    elif sub_e:
+        short = 'только вечер'
+        full = 'только вечер (18:00)'
+    else:
+        short = 'выключена'
+        full = 'выключена'
+    return sub_m, sub_e, short, full
+
+
+def _get_push_summary(user_id):
+    notify_updates, n_repl, n_hw, n_sess = core.get_user_notify_prefs(user_id)
+    active = []
+    if n_repl:
+        active.append('замены')
+    if n_hw:
+        active.append('ДЗ')
+    if n_sess:
+        active.append('сессия')
+    if notify_updates:
+        if not active:
+            short = 'включены, но все категории выключены'
+        else:
+            short = 'вкл: ' + ', '.join(active)
+    else:
+        short = 'выключены'
+    return notify_updates, n_repl, n_hw, n_sess, short, active
+
+
 def open_settings_menu(chat_id, user_obj, message_id=None):
     user = get_user_data(user_obj.id)
     if not user or not is_group_valid(user[7], user[0], user[1]):
@@ -124,36 +161,11 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         )
         return
 
-    course, group_name, subscribed, is_st, is_hw, notify_updates, managed_group, fac_code = user
+    course, group_name, _subscribed, is_st, _is_hw, _notify_updates, managed_group, fac_code = user
     fac_short = get_faculty_short(fac_code)
     role_text = get_role_label(user_obj)
-    sub_m, sub_e = get_user_mailing_prefs(user_obj.id)
-    if sub_m and sub_e:
-        sub_status = 'утро (07:00) и вечер (18:00)'
-    elif sub_m:
-        sub_status = 'только утро (07:00)'
-    elif sub_e:
-        sub_status = 'только вечер (18:00)'
-    else:
-        sub_status = 'выключена'
-    sub_m_btn = '☀️ Утренняя рассылка (07:00): ВКЛ' if sub_m else '☀️ Утренняя рассылка (07:00): ВЫКЛ'
-    sub_e_btn = '🌙 Вечерняя рассылка (18:00): ВКЛ' if sub_e else '🌙 Вечерняя рассылка (18:00): ВЫКЛ'
-    _n_master, n_repl, n_hw, n_sess = core.get_user_notify_prefs(user_obj.id)
-    if notify_updates:
-        notify_status = (
-            f"пары {'вкл' if n_repl else 'выкл'} • ДЗ {'вкл' if n_hw else 'выкл'} • "
-            f"сессия {'вкл' if n_sess else 'выкл'}"
-        )
-    else:
-        notify_status = 'выключены'
-    notify_btn_text = (
-        '🔔 Уведомления (пары и ДЗ): ВКЛ'
-        if notify_updates
-        else '🔕 Уведомления (пары и ДЗ): ВЫКЛ'
-    )
-    n_repl_btn = f"🔄 Замены и отмены: {'ВКЛ' if n_repl else 'ВЫКЛ'}"
-    n_hw_btn = f"📚 Новые ДЗ: {'ВКЛ' if n_hw else 'ВЫКЛ'}"
-    n_sess_btn = f"🎓 Уведомления о сессии: {'ВКЛ' if n_sess else 'ВЫКЛ'}"
+    sub_m, sub_e, mail_short, _mail_full = _get_mailing_summary(user_obj.id)
+    _nm, _nr, _nh, _ns, push_short, _active = _get_push_summary(user_obj.id)
 
     managed_line = ''
     if is_st == 1 and not is_admin_user(user_obj) and managed_group:
@@ -166,22 +178,14 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         f'📚 <b>Группа просмотра:</b> {esc(group_name)}'
         f'{managed_line}\n'
         f'👤 <b>Статус:</b> {role_text}\n'
-        f'🗓 <b>Авторассылка (с ДЗ):</b> {sub_status}\n'
-        f'⚡ <b>Уведомления (пары и ДЗ):</b> {notify_status}</blockquote>\n\n'
-        '<i>Выбери нужный пункт ниже:</i>'
+        f'🔔 <b>Пуши:</b> {push_short}\n'
+        f'🗓 <b>Рассылка:</b> {mail_short}</blockquote>\n\n'
+        '<i>Выбери раздел настроек:</i>'
     )
 
     markup = InlineKeyboardMarkup(row_width=1)
-    markup.add(
-        InlineKeyboardButton(sub_m_btn, callback_data='settings_toggle_sub_morning'),
-        InlineKeyboardButton(sub_e_btn, callback_data='settings_toggle_sub_evening'),
-        InlineKeyboardButton(notify_btn_text, callback_data='settings_toggle_notify'),
-        InlineKeyboardButton(n_repl_btn, callback_data='settings_toggle_notify_repl'),
-        InlineKeyboardButton(n_hw_btn, callback_data='settings_toggle_notify_hw'),
-        InlineKeyboardButton(n_sess_btn, callback_data='settings_toggle_notify_session'),
-        InlineKeyboardButton('📲 Расписание в календарь (.ics)', callback_data='settings_export_ics'),
-        InlineKeyboardButton('📲 Дедлайны и сессия в календарь (.ics)', callback_data='settings_export_deadlines_ics'),
-    )
+    markup.add(InlineKeyboardButton('🔔 Уведомления и рассылки', callback_data='settings_notifications_menu'))
+    markup.add(InlineKeyboardButton('📲 Календарь и экспорт', callback_data='settings_calendar_menu'))
     _webapp_url = core.get_webapp_url()
     if _webapp_url and _webapp_url.startswith('https://'):
         markup.add(InlineKeyboardButton('📱 Открыть Mini App', web_app=WebAppInfo(url=_webapp_url)))
@@ -195,6 +199,80 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
         return
     send_mascot_art(chat_id, 'marten_settings', text, reply_markup=markup)
+
+
+def _open_notify_settings_menu(chat_id, user_obj, message_id=None, call_message=None):
+    user = get_user_data(user_obj.id)
+    if not user:
+        return
+    notify_updates, n_repl, n_hw, n_sess, _push_short, _active = _get_push_summary(user_obj.id)
+    sub_m, sub_e, _mail_short, _mail_full = _get_mailing_summary(user_obj.id)
+
+    text = (
+        '🔔 <b>УВЕДОМЛЕНИЯ И РАССЫЛКИ</b>\n\n'
+        '<blockquote>'
+        f"⚡ <b>Пуши о событиях:</b> {'включены' if notify_updates else 'выключены'}\n"
+        f"• 🔄 Замены и отмены: {'вкл.' if n_repl else 'выкл.'}\n"
+        f"• 📚 Новые ДЗ: {'вкл.' if n_hw else 'выкл.'}\n"
+        f"• 🎓 Сессия: {'вкл.' if n_sess else 'выкл.'}\n"
+        f"☀️ <b>Утренняя рассылка (07:00):</b> {'вкл.' if sub_m else 'выкл.'}\n"
+        f"🌙 <b>Вечерняя рассылка (18:00):</b> {'вкл.' if sub_e else 'выкл.'}"
+        '</blockquote>\n\n'
+        '<i>Пуши приходят сразу при изменениях. Рассылка приходит по расписанию и включает ДЗ.</i>'
+    )
+    if not notify_updates:
+        text += '\n\n<i>ℹ️ Общий тумблер пушей выключен — уведомления о событиях сейчас не приходят.</i>'
+
+    markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        InlineKeyboardButton(
+            f"🔔 Пуши о событиях: {'ВКЛ' if notify_updates else 'ВЫКЛ'}",
+            callback_data='settings_toggle_notify',
+        ),
+        InlineKeyboardButton(f"🔄 Замены и отмены: {'ВКЛ' if n_repl else 'ВЫКЛ'}", callback_data='settings_toggle_notify_repl'),
+        InlineKeyboardButton(f"📚 Новые ДЗ: {'ВКЛ' if n_hw else 'ВЫКЛ'}", callback_data='settings_toggle_notify_hw'),
+        InlineKeyboardButton(f"🎓 Сессия: {'ВКЛ' if n_sess else 'ВЫКЛ'}", callback_data='settings_toggle_notify_session'),
+        InlineKeyboardButton(
+            f"☀️ Утренняя рассылка (07:00): {'ВКЛ' if sub_m else 'ВЫКЛ'}",
+            callback_data='settings_toggle_sub_morning',
+        ),
+        InlineKeyboardButton(
+            f"🌙 Вечерняя рассылка (18:00): {'ВКЛ' if sub_e else 'ВЫКЛ'}",
+            callback_data='settings_toggle_sub_evening',
+        ),
+        InlineKeyboardButton('🔙 Назад в настройки', callback_data='settings_back_main'),
+    )
+    if call_message is not None:
+        update_html_view(call_message, text, markup)
+    elif message_id:
+        safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
+    else:
+        send_mascot_art(chat_id, 'marten_settings', text, reply_markup=markup)
+
+
+def _open_calendar_menu(chat_id, user_obj, message_id=None, call_message=None):
+    text = (
+        '📲 <b>КАЛЕНДАРЬ И ЭКСПОРТ</b>\n\n'
+        '<blockquote>Добавляй расписание и важные даты в Google / Apple Календарь — '
+        'бот пришлёт готовый файл <code>.ics</code>.</blockquote>\n\n'
+        '• <b>Расписание пар</b> — ближайшие 14 дней с заменами и ДЗ, напоминание за 15 минут.\n'
+        '• <b>Дедлайны и сессия</b> — ДЗ, экзамены, зачёты и консультации, напоминание за сутки.'
+    )
+    markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        InlineKeyboardButton('📅 Расписание пар на 14 дней (.ics)', callback_data='settings_export_ics'),
+        InlineKeyboardButton('⏳ Дедлайны и сессия (.ics)', callback_data='settings_export_deadlines_ics'),
+    )
+    _webapp_url = core.get_webapp_url()
+    if _webapp_url and _webapp_url.startswith('https://'):
+        markup.add(InlineKeyboardButton('📱 Открыть Mini App', web_app=WebAppInfo(url=_webapp_url)))
+    markup.add(InlineKeyboardButton('🔙 Назад в настройки', callback_data='settings_back_main'))
+    if call_message is not None:
+        update_html_view(call_message, text, markup)
+    elif message_id:
+        safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
+    else:
+        bot.send_message(chat_id, text, reply_markup=markup, parse_mode='HTML')
 
 
 @bot.message_handler(commands=['start'], chat_types=['private'])
@@ -768,7 +846,7 @@ def handle_onboarding_and_settings_callbacks(call):
             bot.answer_callback_query(call.id, alert)
         except Exception:
             pass
-        open_settings_menu(chat_id, call.from_user, msg_id)
+        _open_notify_settings_menu(chat_id, call.from_user, call_message=call.message)
         return
 
     if data == 'settings_toggle_notify':
@@ -796,7 +874,7 @@ def handle_onboarding_and_settings_callbacks(call):
             bot.answer_callback_query(call.id, alert)
         except Exception:
             pass
-        open_settings_menu(chat_id, call.from_user, msg_id)
+        _open_notify_settings_menu(chat_id, call.from_user, call_message=call.message)
         return
 
     if data in ('settings_toggle_notify_repl', 'settings_toggle_notify_hw', 'settings_toggle_notify_session'):
@@ -829,6 +907,18 @@ def handle_onboarding_and_settings_callbacks(call):
             bot.answer_callback_query(call.id, alert)
         except Exception:
             pass
+        _open_notify_settings_menu(chat_id, call.from_user, call_message=call.message)
+        return
+
+    if data == 'settings_notifications_menu':
+        _open_notify_settings_menu(chat_id, call.from_user, call_message=call.message)
+        return
+
+    if data == 'settings_calendar_menu':
+        _open_calendar_menu(chat_id, call.from_user, call_message=call.message)
+        return
+
+    if data == 'settings_back_main':
         open_settings_menu(chat_id, call.from_user, msg_id)
         return
 
