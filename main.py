@@ -180,6 +180,7 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         InlineKeyboardButton(n_hw_btn, callback_data='settings_toggle_notify_hw'),
         InlineKeyboardButton(n_sess_btn, callback_data='settings_toggle_notify_session'),
         InlineKeyboardButton('📲 Расписание в календарь (.ics)', callback_data='settings_export_ics'),
+        InlineKeyboardButton('📲 Дедлайны и сессия в календарь (.ics)', callback_data='settings_export_deadlines_ics'),
     )
     _webapp_url = core.get_webapp_url()
     if _webapp_url and _webapp_url.startswith('https://'):
@@ -335,13 +336,13 @@ def cmd_quick_actions(message):
             '/week — расписание на неделю\n'
             '/hw — домашние задания\n'
             '/session — расписание сессии\n'
-            '/study — посещаемость, дедлайны и архив ДЗ\n'
+            '/study — посещаемость и архив ДЗ\n'
             '/archive — архив прошедших ДЗ\n'
             '/search — поиск преподавателя или свободных аудиторий\n'
             '/settings — настройки и профиль\n'
             '/cancel — отменить текущее действие\n'
             '</blockquote>\n\n'
-            '📊 <b>Учёба</b> — калькулятор посещаемости, дедлайны и архив ДЗ — '
+            '📊 <b>Учёба</b> — калькулятор посещаемости и архив ДЗ — '
             'всегда доступна кнопкой в главном меню.',
             parse_mode='HTML',
         )
@@ -845,6 +846,32 @@ def handle_onboarding_and_settings_callbacks(call):
             chat_id,
             bio,
             caption='📲 <b>Расписание на 14 дней (.ics)</b>\n<i>Открой файл на телефоне, чтобы добавить пары (вместе с заменами и ДЗ) в Google/Apple Календарь с напоминанием за 15 минут.</i>',
+            parse_mode='HTML',
+        )
+        return
+
+    if data == 'settings_export_deadlines_ics':
+        user = get_user_data(user_id)
+        if not user or not is_group_valid(user[7], user[0], user[1]):
+            return
+        try:
+            ics_bytes = study_tools.build_deadlines_ics_bytes(user[1], user[7], viewer_user_id=user_id)
+        except Exception as e_ics:
+            ics_bytes = None
+            print(f'Ошибка генерации .ics дедлайнов: {e_ics}')
+        if not ics_bytes:
+            bot.send_message(chat_id, 'ℹ️ Ближайших дедлайнов и событий сессии нет — экспортировать пока нечего.')
+            return
+        bio = io.BytesIO(ics_bytes)
+        bio.name = 'deadlines_si_uunit.ics'
+        bot.send_document(
+            chat_id,
+            bio,
+            caption=(
+                '📲 <b>Дедлайны и сессия в календарь (.ics)</b>\n'
+                '<i>ДЗ, экзамены, зачёты и консультации с напоминанием за сутки. '
+                'Открой файл на телефоне, чтобы добавить всё в Google/Apple Календарь.</i>'
+            ),
             parse_mode='HTML',
         )
         return
@@ -1505,7 +1532,7 @@ if __name__ == '__main__':
             BotCommand('week', 'Расписание на неделю'),
             BotCommand('hw', 'Домашние задания'),
             BotCommand('session', 'Расписание сессии'),
-            BotCommand('study', 'Посещаемость, дедлайны и архив ДЗ'),
+            BotCommand('study', 'Посещаемость и архив ДЗ'),
             BotCommand('archive', 'Архив прошедших ДЗ'),
             BotCommand('search', 'Поиск преподавателя / аудитории'),
             BotCommand('settings', 'Настройки и профиль'),

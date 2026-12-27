@@ -1711,68 +1711,16 @@ def _vk_study_fac(user):
 def send_vk_study_hub(vk, peer_id, vk_user_id, user):
     fac = _vk_study_fac(user)
     kb = VkKeyboard(inline=True)
-    kb.add_button('⏳ Дедлайны', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_study_dl'})
-    kb.add_line()
     kb.add_button('🗄 Архив ДЗ', color=VkKeyboardColor.POSITIVE, payload={'act': 'vk_study_ar', 'p': 0, 'm': 'past'})
     kb.add_line()
     kb.add_button('🎯 Посещаемость', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att', 'p': 0})
     txt = (
         '📊 УЧЕБНЫЙ ЦЕНТР\n'
         f'🎓 Группа: {user.get("group_name", "")} • {get_faculty_short(fac)}\n\n'
-        '• ⏳ Дедлайны — все ДЗ и экзамены (включая консультации) на одном экране\n'
         '• 🗄 Архив ДЗ — прошедшие задания и вложения\n'
         '• 🎯 Посещаемость — процент по предметам, отметки пропусков и калькулятор цели'
     )
     send_vk_mascot_art(vk, peer_id, 'marten_classes', txt, keyboard=kb.get_keyboard())
-
-
-def send_vk_study_deadlines(vk, peer_id, vk_user_id, user):
-    fac = _vk_study_fac(user)
-    grp = user.get('group_name', '')
-    neg_uid = -abs(int(vk_user_id))
-    data = study_tools._build_deadlines_data(grp, fac, viewer_user_id=neg_uid)
-    up_hw = data['upcoming_hw']
-    exams = data['upcoming_exams']
-    overdue = data['overdue_hw']
-    hw_week = sum(1 for e in up_hw if 0 <= e['days'] <= 7 and not e['done'])
-    ex_week = sum(1 for e in exams if 0 <= e['days'] <= 7)
-    lines = [
-        '⏳ КАЛЬКУЛЯТОР ДЕДЛАЙНОВ',
-        f'🎓 {grp} • {get_faculty_short(fac)}',
-        f'📅 {now_local().strftime("%d.%m.%Y")}',
-        '',
-        f'На ближайшие 7 дней: ДЗ — {hw_week}, экзаменов/зачётов — {ex_week}',
-    ]
-    lines.append('\n📚 ДОМАШКА:')
-    if up_hw:
-        for e in up_hw[:8]:
-            marks = (' ✅' if e['done'] else '') + (' 📎' if e['has_attach'] else '') + (' 📋' if e['has_queue'] else '')
-            lines.append(f'• {study_tools._deadline_when_label(e["days"])} — {e["subject"]} ({e["date_str"][:5]}){marks}')
-        if len(up_hw) > 8:
-            lines.append(f'…и ещё {len(up_hw) - 8}')
-    else:
-        lines.append('Дедлайнов по домашке нет.')
-    lines.append('\n🎓 СЕССИЯ:')
-    if exams:
-        for e in exams[:6]:
-            t_part = f' {e["time"]}' if e['time'] else ''
-            room_part = f' • {e["room"]}' if e['room'] else ''
-            lines.append(f'• {study_tools._deadline_when_label(e["days"])} — {e["subject"]} ({e["type"]}){t_part}{room_part}')
-        if len(exams) > 6:
-            lines.append(f'…и ещё {len(exams) - 6}')
-    else:
-        lines.append('Экзаменов и зачётов пока нет.')
-    if overdue:
-        lines.append(f'\n⚠️ ПРОСРОЧЕНО, НЕ ОТМЕЧЕНО: {len(overdue)}')
-        for e in overdue[:4]:
-            lines.append(f'• {e["subject"]} ({e["date_str"]}) — просрочено {abs(e["days"])} дн.')
-    kb = VkKeyboard(inline=True)
-    kb.add_button('📚 Домашка', color=VkKeyboardColor.POSITIVE, payload={'act': 'hw_menu'})
-    kb.add_button('🗄 Архив ДЗ', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study_ar', 'p': 0, 'm': 'past'})
-    kb.add_line()
-    kb.add_button('🔄 Обновить', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_study_dl'})
-    kb.add_button('🔙 В учебный центр', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study'})
-    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
 
 
 def send_vk_study_archive(vk, peer_id, vk_user_id, user, page=0, mode='past'):
@@ -2312,8 +2260,8 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
         return
 
     if act == 'vk_study_dl':
-        log_stat_event('vk_study')
-        send_vk_study_deadlines(vk, peer_id, user_id, user)
+        # Старая кнопка из ранее отправленных сообщений: раздел убран из меню
+        send_vk_study_hub(vk, peer_id, user_id, user)
         return
 
     if act == 'vk_study_ar':

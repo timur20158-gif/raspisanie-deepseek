@@ -1225,10 +1225,7 @@ def _build_homework_menu_payload(user_obj, group_name):
         InlineKeyboardButton('📆 Неделя', callback_data='hw_view_week'),
         InlineKeyboardButton('🗓 Все ДЗ', callback_data='hw_view_all'),
     )
-    markup.row(
-        InlineKeyboardButton('🗄 Архив ДЗ', callback_data='hw_view_archive'),
-        InlineKeyboardButton('⏳ Дедлайны', callback_data='study_deadlines'),
-    )
+    markup.row(InlineKeyboardButton('🗄 Архив ДЗ', callback_data='hw_view_archive'))
     if can_manage_hw(user_obj):
         markup.row(
             InlineKeyboardButton('🔍 По дате', callback_data='hw_view_manual'),

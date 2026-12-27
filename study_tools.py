@@ -477,14 +477,12 @@ def build_study_hub(user_obj):
         f'📅 <b>Сегодня:</b> {DAYS_RUS[today.weekday()]}, {today.strftime("%d.%m.%Y")}</blockquote>\n\n'
         'Яша поможет держать учёбу под контролем:\n\n'
         '🎯 <b>Посещаемость</b> — калькулятор: процент по каждому предмету и сколько пар ещё можно пропустить до цели.\n'
-        '⏳ <b>Дедлайны</b> — все ДЗ и экзамены на одном экране: сколько дней осталось и где уже горит.\n'
-        '🗄 <b>Архив ДЗ</b> — прошедшие и сданные задания с поиском по предмету и вложениям.\n\n'
+        '🗄 <b>Архив ДЗ</b> — прошедшие и сданные задания с поиском по предмету, преподавателю, дате и вложениям.\n\n'
         '<i>Выбери раздел ниже 👇</i>'
     )
     markup = InlineKeyboardMarkup(row_width=1)
     markup.add(
         InlineKeyboardButton('🎯 Калькулятор посещаемости', callback_data='study_att'),
-        InlineKeyboardButton('⏳ Калькулятор дедлайнов', callback_data='study_deadlines'),
         InlineKeyboardButton('🗄 Архив ДЗ', callback_data='hw_view_archive'),
     )
     webapp_url = core.get_webapp_url()
@@ -982,7 +980,7 @@ def _format_deadlines_text(group_name, fac_code, data, for_group=False):
         load_lbl = '🔥 Горячая пора — дедлайны идут плотно'
 
     text = (
-        '⏳ <b>КАЛЬКУЛЯТОР ДЕДЛАЙНОВ</b>\n'
+        '⏳ <b>БЛИЖАЙШИЕ ДЕДЛАЙНЫ</b>\n'
         f'<blockquote>📚 <b>Группа:</b> {esc(group_name)} • {esc(get_faculty_short(fac_code))}\n'
         f'📅 <b>Сегодня:</b> {DAYS_RUS[today_dt.weekday()]}, {today_dt.strftime("%d.%m.%Y")}</blockquote>\n\n'
         f'🔥 <b>Нагрузка на неделю:</b> {load_lbl}\n'
@@ -1058,8 +1056,8 @@ def _format_deadlines_text(group_name, fac_code, data, for_group=False):
 
     if for_group:
         text += (
-            '\n<i>Личные отметки «сделал» и календарь дедлайнов доступны в личке с ботом: '
-            '📊 Учёба → Дедлайны.</i>'
+            '\n<i>Личные отметки «сделал» и архив ДЗ доступны в личке с ботом: '
+            '📊 Учёба → Архив ДЗ.</i>'
         )
     else:
         text += (
@@ -1067,28 +1065,6 @@ def _format_deadlines_text(group_name, fac_code, data, for_group=False):
             'чтобы посмотреть прошедшие.</i>'
         )
     return text
-
-
-def build_deadlines_view(user_obj):
-    user = get_user_data(user_obj.id)
-    if not user or not is_group_valid(user[7], user[0], user[1]):
-        return None, None
-    group_name, fac_code = user[1], user[7]
-    data = _build_deadlines_data(group_name, fac_code, viewer_user_id=user_obj.id)
-    text = _format_deadlines_text(group_name, fac_code, data)
-    markup = InlineKeyboardMarkup(row_width=2)
-    markup.row(
-        InlineKeyboardButton('📚 Домашка', callback_data='hw_menu_back'),
-        InlineKeyboardButton('🗄 Архив ДЗ', callback_data='hw_view_archive'),
-    )
-    markup.row(
-        InlineKeyboardButton('📲 Все дедлайны в календарь (.ics)', callback_data='study_deadlines_ics'),
-    )
-    markup.row(
-        InlineKeyboardButton('🔄 Обновить', callback_data='study_deadlines'),
-        InlineKeyboardButton('🔙 В учебный центр', callback_data='study_home'),
-    )
-    return text, markup
 
 
 def build_group_deadlines_text(course, group_name, faculty_code=None):
@@ -1413,45 +1389,13 @@ def handle_study_callbacks(call):
             _answer_cb(call, f'⚠️ Не удалось отправить CSV: {e_csv}', show_alert=True)
         return
 
-    if data == 'study_deadlines_ics':
-        user = _valid_user_or_alert(call)
-        if not user:
-            return
-        try:
-            ics_bytes = build_deadlines_ics_bytes(user[1], user[7], viewer_user_id=user_id)
-        except Exception as e_ics:
-            ics_bytes = None
-            print(f'Ошибка генерации .ics дедлайнов: {e_ics}')
-        if not ics_bytes:
-            _answer_cb(call, 'ℹ️ Ближайших дедлайнов нет — экспортировать нечего', show_alert=True)
-            return
-        try:
-            bio = io.BytesIO(ics_bytes)
-            bio.name = 'deadlines_si_uunit.ics'
-            bot.send_document(
-                call.message.chat.id,
-                bio,
-                caption=(
-                    '📲 <b>Дедлайны в календарь (.ics)</b>\n'
-                    '<i>ДЗ и события сессии с напоминанием за сутки. Открой файл на телефоне, '
-                    'чтобы добавить всё в Google/Apple Календарь.</i>'
-                ),
-                parse_mode='HTML',
-            )
-            _answer_cb(call, '📲 Календарь дедлайнов отправлен')
-        except Exception as e_send:
-            _answer_cb(call, f'⚠️ Не удалось отправить .ics: {e_send}', show_alert=True)
-        return
-
-    if data == 'study_deadlines':
-        user = _valid_user_or_alert(call)
-        if not user:
-            return
-        _answer_cb(call)
-        log_stat_event('deadlines')
-        text, markup = build_deadlines_view(call.from_user)
-        if text:
-            update_html_view(call.message, text, markup)
+    if data in ('study_deadlines', 'study_deadlines_ics'):
+        _answer_cb(
+            call,
+            'ℹ️ Раздел «Калькулятор дедлайнов» убран из меню. '
+            'Календарь дедлайнов можно скачать в ⚙️ Настройках.',
+            show_alert=True,
+        )
         return
 
     _answer_cb(call)
