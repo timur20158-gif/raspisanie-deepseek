@@ -123,6 +123,7 @@ def _vk_sender_worker():
                     core.update_broadcast_delivery(broadcast_job_id, 'vk', peer_id, 'error', f'VK API {getattr(api_e, "code", "")}')
         except Exception as e:
             print(f'Ошибка фоновой отправки VK: {e}')
+            core.log_error_event('vk_sender', e, f'peer={peer_id}')
             if broadcast_job_id:
                 core.update_broadcast_delivery(broadcast_job_id, 'vk', peer_id, 'error', str(e)[:200])
         finally:

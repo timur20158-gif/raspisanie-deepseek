@@ -1239,6 +1239,7 @@ def handle_schedule_docx_upload(message):
             tmp_docx_path, default_faculty=fac_from_fname
         )
     except Exception as e:
+        core.log_error_event('docx_upload', e, fname)
         bot.edit_message_text(
             f'❌ <b>Ошибка при чтении файла расписания:</b>\n<code>{esc(e)}</code>',
             message.chat.id,
@@ -1708,21 +1709,19 @@ def _build_stats_tabs_keyboard(active_tab='overview'):
         ('overview', '📊 Сводка'),
         ('clicks', '📈 Клики'),
         ('groups', '🎓 Группы'),
-        ('starostas', '🌟 Старосты'),
-        ('changes', '🕵️ Правки'),
-        ('audit', '📜 Админ-лог'),
         ('system', '🖥 Система'),
     ]
-    markup = InlineKeyboardMarkup(row_width=3)
+    markup = InlineKeyboardMarkup(row_width=2)
     btns = []
     for key, lbl in tabs:
         btn_lbl = f'• {lbl} •' if key == active_tab else lbl
         btns.append(InlineKeyboardButton(btn_lbl, callback_data=f'spec_stats_tab_{key}'))
-    for i in range(0, len(btns), 3):
-        markup.row(*btns[i:i + 3])
+    markup.row(*btns[0:2])
+    markup.row(*btns[2:4])
+    more_active = active_tab in ('starostas', 'changes', 'audit')
+    markup.row(InlineKeyboardButton('• 📁 Ещё •' if more_active else '📁 Ещё', callback_data='spec_stats_more'))
     if active_tab == 'clicks':
         markup.row(InlineKeyboardButton('📊 График TG vs VK (PNG)', callback_data='spec_stats_chart'))
-    markup.row(InlineKeyboardButton('📥 Экспорт данных в CSV', callback_data='spec_csv_menu'))
     markup.row(
         InlineKeyboardButton('🔄 Обновить', callback_data=f'spec_stats_tab_{active_tab}'),
         InlineKeyboardButton('🔙 В меню', callback_data='spec_back'),
@@ -1966,6 +1965,33 @@ def send_stats_panel(chat_id, user_obj, tab='overview', message_id=None):
             tg_q = MAILING_QUEUE.qsize()
             vk_q = core.VK_QUEUE_SIZE_HOOK() if callable(getattr(core, 'VK_QUEUE_SIZE_HOOK', None)) else 0
 
+            try:
+                cursor.execute('SELECT COUNT(*) FROM schedules')
+                sched_cnt = cursor.fetchone()[0]
+                cursor.execute('SELECT COUNT(*) FROM session_exams')
+                sess_cnt = cursor.fetchone()[0]
+                cursor.execute('SELECT COUNT(*) FROM homeworks')
+                hw_cnt = cursor.fetchone()[0]
+                cursor.execute("SELECT COUNT(*) FROM broadcast_jobs WHERE status = 'scheduled'")
+                sched_jobs = cursor.fetchone()[0]
+                cursor.execute("SELECT COUNT(*) FROM broadcast_jobs WHERE status = 'scheduled' AND send_at < ?", (time.time() - 120,))
+                overdue_jobs = cursor.fetchone()[0]
+                cursor.execute('SELECT COUNT(*) FROM error_log')
+                err_cnt = cursor.fetchone()[0]
+                cursor.execute('SELECT created_at, source, message FROM error_log ORDER BY id DESC LIMIT 3')
+                last_errors = cursor.fetchall()
+                cursor.execute('SELECT created_at, kind, faculty, summary FROM import_backups ORDER BY id DESC LIMIT 1')
+                last_imp = cursor.fetchone()
+                cursor.execute("SELECT value FROM app_meta WHERE key = 'last_global_reset_year'")
+                reset_row = cursor.fetchone()
+                db_ok = True
+            except Exception:
+                sched_cnt = sess_cnt = hw_cnt = sched_jobs = overdue_jobs = err_cnt = 0
+                last_errors = []
+                last_imp = None
+                reset_row = None
+                db_ok = False
+
             ram_str = ''
             try:
                 with open('/proc/self/status', 'r', encoding='utf-8') as f_st:
@@ -1977,15 +2003,39 @@ def send_stats_panel(chat_id, user_obj, tab='overview', message_id=None):
             except Exception:
                 pass
 
+            if last_imp:
+                imp_lbl = 'расписание' if last_imp[1] == 'schedule' else 'сессия'
+                imp_line = f'{get_faculty_short(last_imp[2])} ({imp_lbl}, {last_imp[0][:16]})'
+            else:
+                imp_line = 'нет'
+            err_line = (
+                f'🩺 <b>Ошибок в журнале:</b> {err_cnt}'
+                + (f' • ⚠️ просроченных рассылок: <b>{overdue_jobs}</b>' if overdue_jobs else '')
+            )
+            err_rows_txt = ''
+            if last_errors:
+                err_rows_txt = '\n\n<b>Последние ошибки:</b>\n' + '\n'.join(
+                    f'• <code>{esc(str(e_cr or "")[5:16])}</code> [{esc(short_text(e_src or "", 22))}] '
+                    f'{esc(short_text(e_msg or "", 60))}'
+                    for e_cr, e_src, e_msg in last_errors
+                )
+
             text = (
-                f'🖥 <b>СТАТУС СИСТЕМЫ</b> <i>({stamp})</i>\n\n'
+                f'🖥 <b>СТАТУС И ЗДОРОВЬЕ СИСТЕМЫ</b> <i>({stamp})</i>\n\n'
                 f'<blockquote>⏱ <b>Аптайм:</b> {up_str}'
                 f'{ram_str}\n'
                 f'💾 <b>БД schedule.db:</b> {db_mb:.2f} МБ <i>(WAL: {wal_mb:.2f} МБ)</i>\n'
-                f'🧵 <b>Активных потоков:</b> {len(thread_names)}</blockquote>\n\n'
+                f'🧵 <b>Активных потоков:</b> {len(thread_names)}\n'
+                f"🗄 <b>Доступ к БД:</b> {'✅ в норме' if db_ok else '⚠️ есть ошибка'}\n"
+                f'📅 <b>Расписание:</b> {sched_cnt} пар • 🎓 <b>Сессия:</b> {sess_cnt} записей • 📚 <b>ДЗ:</b> {hw_cnt}\n'
+                f'🕒 <b>Отложенных рассылок:</b> {sched_jobs}\n'
+                f'🧾 <b>Последний импорт:</b> {esc(imp_line)}\n'
+                f'🔄 <b>Сброс года:</b> {esc(reset_row[0] if reset_row else "ещё не выполнялся")}</blockquote>\n\n'
                 f'📱 <b>Telegram рассылка:</b> {tg_mail_ok} (очередь: <b>{tg_q}</b>)\n'
                 f'🔵 <b>VK LongPoll:</b> {vk_bot_ok}\n'
-                f'🔵 <b>VK рассылка:</b> {vk_send_ok} (очередь: <b>{vk_q}</b>)'
+                f'🔵 <b>VK рассылка:</b> {vk_send_ok} (очередь: <b>{vk_q}</b>)\n'
+                f'{err_line}'
+                f'{err_rows_txt}'
             )
 
         elif tab == 'changes':
@@ -2190,6 +2240,14 @@ def build_csv_export(kind):
         header = ['Дата и время', 'ID админа', 'Логин', 'Действие', 'Подробности']
         return f'admin_log_{stamp_fn}.csv', _to_csv_bytes(header, rows)
 
+    if kind == 'errors':
+        with db_connection() as conn:
+            rows = conn.execute(
+                'SELECT created_at, source, message, context FROM error_log ORDER BY id DESC LIMIT 2000'
+            ).fetchall()
+        header = ['Дата и время', 'Источник', 'Ошибка', 'Контекст']
+        return f'errors_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
     if kind == 'broadcasts':
         with db_connection() as conn:
             jobs = conn.execute(
@@ -2226,10 +2284,11 @@ def open_csv_export_menu(chat_id, msg_id):
         ('clicks', '📈 Клики'),
         ('audit', '📜 Админ-лог'),
         ('broadcasts', '📣 Рассылки'),
+        ('errors', '🩺 Ошибки'),
     ]
     for key, lbl in options:
         kb.add(InlineKeyboardButton(lbl, callback_data=f'spec_csv_{key}'))
-    kb.add(InlineKeyboardButton('🔙 К статистике', callback_data='spec_stats'))
+    kb.add(InlineKeyboardButton('🔙 Назад', callback_data='spec_stats_more'))
     safe_edit_message_text(
         '📥 <b>ЭКСПОРТ ДАННЫХ В CSV</b>\n\n'
         'Файлы открываются в Excel и Google Таблицах (разделитель <code>;</code>, кодировка UTF-8 с BOM).\n'
@@ -3822,6 +3881,27 @@ def handle_admin_and_replacements_callbacks(call):
         )
         return
 
+    if data == 'spec_stats_more':
+        if not is_admin_user(call.from_user):
+            return
+        kb_more = InlineKeyboardMarkup(row_width=1)
+        kb_more.add(
+            InlineKeyboardButton('🌟 Старосты', callback_data='spec_stats_tab_starostas'),
+            InlineKeyboardButton('🕵️ Правки (замены и отмены)', callback_data='spec_stats_tab_changes'),
+            InlineKeyboardButton('📜 Журнал администраторов', callback_data='spec_stats_tab_audit'),
+            InlineKeyboardButton('📥 Экспорт данных в CSV', callback_data='spec_csv_menu'),
+            InlineKeyboardButton('🔙 К статистике', callback_data='spec_stats'),
+        )
+        safe_edit_message_text(
+            '📁 <b>ДОПОЛНИТЕЛЬНЫЕ РАЗДЕЛЫ СТАТИСТИКИ</b>\n\n'
+            '<i>Здесь то, что нужно не каждый день: старосты, журнал правок, действия админов и экспорт.</i>',
+            chat_id,
+            msg_id,
+            reply_markup=kb_more,
+            parse_mode='HTML',
+        )
+        return
+
     if data == 'spec_csv_menu':
         if not is_admin_user(call.from_user):
             return
@@ -3843,6 +3923,7 @@ def handle_admin_and_replacements_callbacks(call):
             title_map = {
                 'users': 'Пользователи', 'groups': 'Группы', 'starostas': 'Старосты',
                 'clicks': 'Клики', 'audit': 'Журнал администраторов', 'broadcasts': 'Рассылки',
+                'errors': 'Журнал ошибок',
             }
             try:
                 bot.send_document(
@@ -4727,6 +4808,32 @@ def build_session_view(group_name, faculty_code=None, can_edit=False):
     return text.strip(), markup
 
 
+_SESSION_UNDO = {}
+_SESSION_UNDO_LOCK = threading.Lock()
+_SESSION_UNDO_TTL = 120
+
+
+def _remember_session_undo(group_name, row):
+    with _SESSION_UNDO_LOCK:
+        _SESSION_UNDO[group_name] = (time.time(), tuple(row))
+
+
+def _get_session_undo(group_name):
+    with _SESSION_UNDO_LOCK:
+        ent = _SESSION_UNDO.get(group_name)
+        if not ent:
+            return None
+        if time.time() - ent[0] > _SESSION_UNDO_TTL:
+            _SESSION_UNDO.pop(group_name, None)
+            return None
+        return ent[1]
+
+
+def _clear_session_undo(group_name):
+    with _SESSION_UNDO_LOCK:
+        _SESSION_UNDO.pop(group_name, None)
+
+
 def build_session_manage_view(group_name, faculty_code=None, tab='exams', page=0):
     """Отдельная страница управления сессией: вкладки «Экзамены и зачёты» / «Консультации»."""
     upcoming, passed, today = _load_session_events(group_name, faculty_code)
@@ -4807,6 +4914,9 @@ def build_session_manage_view(group_name, faculty_code=None, tab='exams', page=0
             InlineKeyboardButton('➕ Экзамен / зачёт', callback_data='sess_add'),
             InlineKeyboardButton('➕ Консультация', callback_data='sess_type_Консультация'),
         )
+    undo_row = _get_session_undo(group_name)
+    if undo_row:
+        markup.row(InlineKeyboardButton('↩️ Отменить последнее удаление', callback_data='sess_undo_del'))
     markup.row(
         InlineKeyboardButton('🔄 Обновить', callback_data=f'sess_manage_{tab}_{page}'),
         InlineKeyboardButton('🔙 К сессии', callback_data='sess_refresh'),
@@ -4971,6 +5081,16 @@ def _save_session_exam_and_notify(chat_id, author_id, fac_code, group_name, ex_d
     )
 
 
+def _after_session_date_choice(chat_id, user_id, st, msg_id=None):
+    """Для консультации сразу подставляем время 14:00 и пропускаем шаг выбора времени."""
+    if 'консульт' in str(st.get('exam_type', '')).lower() or 'конс.' in str(st.get('exam_type', '')).lower():
+        st = dict(st)
+        st['exam_time'] = '14:00'
+        st['time_default'] = True
+        return _ask_session_extra_step(chat_id, user_id, st, msg_id=msg_id)
+    return _ask_session_time_step(chat_id, user_id, st, msg_id=msg_id)
+
+
 def _ask_session_date_step(chat_id, user_id, state_pl, msg_id=None):
     set_user_state(user_id, 'awaiting_session_exam', dict(state_pl, step='date'))
     today = now_local()
@@ -4990,7 +5110,7 @@ def _ask_session_date_step(chat_id, user_id, state_pl, msg_id=None):
     markup.row(InlineKeyboardButton('❌ Отмена', callback_data='cancel_action'))
     txt = (
         f'🎓 <b>{esc(state_pl.get("exam_type", "Экзамен"))}</b> — <b>{esc(state_pl.get("subject", ""))}</b>\n\n'
-        f'<b>Шаг 3 из 5.</b> Выбери дату кнопкой или напиши её в чат (например, <code>25.12</code> или <code>25.12.2026</code>):'
+        f'📅 Выбери дату события кнопкой или напиши её в чат (например, <code>25.12</code> или <code>25.12.2026</code>):'
     )
     if msg_id:
         safe_edit_message_text(txt, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
@@ -5015,7 +5135,7 @@ def _ask_session_time_step(chat_id, user_id, state_pl, msg_id=None):
     )
     txt = (
         f'📅 <b>Дата:</b> {esc(state_pl.get("exam_date", ""))} • <b>{esc(state_pl.get("subject", ""))}</b>\n\n'
-        f'<b>Шаг 4 из 5.</b> Выбери время начала или напиши его вручную (например, <code>11:30</code>):'
+        f'🕒 Выбери время начала кнопкой или напиши вручную (например, <code>11:30</code>):'
     )
     if msg_id:
         safe_edit_message_text(txt, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
@@ -5026,15 +5146,30 @@ def _ask_session_time_step(chat_id, user_id, state_pl, msg_id=None):
 def _ask_session_extra_step(chat_id, user_id, state_pl, msg_id=None):
     set_user_state(user_id, 'awaiting_session_exam', dict(state_pl, step='extra'))
     markup = InlineKeyboardMarkup(row_width=2)
-    markup.row(
-        InlineKeyboardButton('⏭ Пропустить и сохранить', callback_data='sess_extra_skip'),
-        InlineKeyboardButton('❌ Отмена', callback_data='cancel_action'),
+    is_cons = (
+        'консульт' in str(state_pl.get('exam_type', '')).lower()
+        or 'конс.' in str(state_pl.get('exam_type', '')).lower()
     )
-    t_str = f' • {esc(state_pl.get("exam_time", ""))}' if state_pl.get('exam_time') else ''
+    if is_cons:
+        markup.row(
+            InlineKeyboardButton('🕒 Изменить время', callback_data='sess_time_edit'),
+            InlineKeyboardButton('⏭ Пропустить и сохранить', callback_data='sess_extra_skip'),
+        )
+        markup.row(InlineKeyboardButton('❌ Отмена', callback_data='cancel_action'))
+    else:
+        markup.row(
+            InlineKeyboardButton('⏭ Пропустить и сохранить', callback_data='sess_extra_skip'),
+            InlineKeyboardButton('❌ Отмена', callback_data='cancel_action'),
+        )
+    t_raw = state_pl.get('exam_time', '')
+    if is_cons and state_pl.get('time_default') and t_raw:
+        t_str = f' • <code>{esc(t_raw)}</code> <i>(по умолчанию для консультации)</i>'
+    else:
+        t_str = f' • <code>{esc(t_raw)}</code>' if t_raw else ''
     txt = (
-        f'📅 <b>{esc(state_pl.get("exam_date", ""))}{t_str}</b> • <b>{esc(state_pl.get("subject", ""))}</b>\n\n'
-        f'<b>Шаг 5 из 5.</b> Напиши аудиторию и/или преподавателя (например: <code>ауд. 206, Иванов И.И.</code>) '
-        f'или нажми <b>«Пропустить и сохранить»</b>:'
+        f'📅 <b>{esc(state_pl.get("exam_date", ""))}</b>{t_str} • <b>{esc(state_pl.get("subject", ""))}</b>\n\n'
+        f'📍 Напиши аудиторию и/или преподавателя (например: <code>ауд. 206, Иванов И.И.</code>) '
+        f'или нажми <b>«Пропустить и сохранить»</b>.'
     )
     if msg_id:
         safe_edit_message_text(txt, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
@@ -5066,7 +5201,7 @@ def process_session_exam_input(message, payload):
             )
             return
         st['exam_date'] = parsed_d
-        _ask_session_time_step(message.chat.id, message.from_user.id, st)
+        _after_session_date_choice(message.chat.id, message.from_user.id, st)
         return
 
     if step == 'time':
@@ -5117,7 +5252,7 @@ def process_session_exam_input(message, payload):
 
 
 @bot.callback_query_handler(
-    func=lambda call: call.data in ('sess_add', 'sess_refresh', 'sess_export_ics', 'sess_time_skip', 'sess_extra_skip', 'sess_noop')
+    func=lambda call: call.data in ('sess_add', 'sess_refresh', 'sess_export_ics', 'sess_time_skip', 'sess_extra_skip', 'sess_noop', 'sess_time_edit', 'sess_undo_del')
     or call.data.startswith(('sess_del_', 'sess_delask_', 'sess_manage_', 'sess_type_', 'sess_subj_', 'sess_date_', 'sess_time_'))
 )
 def handle_session_callbacks(call):
@@ -5218,8 +5353,7 @@ def handle_session_callbacks(call):
         )
         markup.row(InlineKeyboardButton('❌ Отмена', callback_data='cancel_action'))
         safe_edit_message_text(
-            '➕ <b>ДОБАВЛЕНИЕ В СЕССИЮ</b>\n\n'
-            '<b>Шаг 1 из 5.</b> Выбери тип события:',
+            '➕ <b>ЧТО ДОБАВЛЯЕМ В СЕССИЮ?</b>\n\nВыбери тип события:',
             chat_id,
             msg_id,
             reply_markup=markup,
@@ -5235,6 +5369,23 @@ def handle_session_callbacks(call):
         m_fac = st.get('faculty') or user[7]
         m_crs = st.get('course') or user[0]
         subjects = get_all_group_subjects(m_crs, m_grp, faculty_code=m_fac)
+        # Для консультации поднимаем наверх предметы, по которым уже есть экзамены/зачёты
+        if 'консульт' in str(ex_type).lower():
+            try:
+                with db_connection() as conn:
+                    exam_subjs = [
+                        r[0] for r in conn.execute(
+                            'SELECT DISTINCT subject_name FROM session_exams '
+                            'WHERE (faculty = ? OR faculty = "") AND group_name = ? '
+                            'AND LOWER(exam_type) NOT LIKE "%консульт%"',
+                            (m_fac, m_grp),
+                        ).fetchall()
+                    ]
+                for ex_s in reversed(exam_subjs):
+                    if ex_s and ex_s not in subjects:
+                        subjects.insert(0, ex_s)
+            except Exception:
+                pass
         st.update({'exam_type': ex_type, 'subjects': subjects, 'step': 'subject', 'group_name': m_grp, 'faculty': m_fac, 'course': m_crs})
         set_user_state(user_id, 'awaiting_session_exam', st)
         markup = InlineKeyboardMarkup(row_width=1)
@@ -5243,7 +5394,7 @@ def handle_session_callbacks(call):
         markup.add(InlineKeyboardButton('❌ Отмена', callback_data='cancel_action'))
         safe_edit_message_text(
             f'🎓 <b>Тип:</b> {esc(ex_type)}\n\n'
-            f'<b>Шаг 2 из 5.</b> Выбери предмет из списка ниже <b>или напиши его название вручную</b>:',
+            f'Выбери предмет из списка или напиши его название вручную:',
             chat_id,
             msg_id,
             reply_markup=markup,
@@ -5269,6 +5420,15 @@ def handle_session_callbacks(call):
             return
         st = dict(st)
         st['exam_date'] = ex_date
+        _after_session_date_choice(chat_id, user_id, st, msg_id=msg_id)
+        return
+
+    if data == 'sess_time_edit':
+        _, st = get_user_state(user_id)
+        if not st:
+            return
+        st = dict(st)
+        st['time_default'] = False
         _ask_session_time_step(chat_id, user_id, st, msg_id=msg_id)
         return
 
@@ -5277,6 +5437,7 @@ def handle_session_callbacks(call):
         if not st:
             return
         st = dict(st)
+        st['time_default'] = False
         st['exam_time'] = '' if data == 'sess_time_skip' else data.replace('sess_time_', '')
         _ask_session_extra_step(chat_id, user_id, st, msg_id=msg_id)
         return
@@ -5314,13 +5475,43 @@ def handle_session_callbacks(call):
             back_page = 0
         eff_fac = user[7] or infer_faculty_by_group(user[1])
         with db_connection() as conn:
-            conn.execute(
-                'DELETE FROM session_exams WHERE id = ? AND (faculty = ? OR faculty = "") AND group_name = ?',
+            deleted_row = conn.execute(
+                'SELECT id, faculty, group_name, exam_date, exam_time, subject_name, exam_type, teacher, room, added_by, created_at '
+                'FROM session_exams WHERE id = ? AND (faculty = ? OR faculty = "") AND group_name = ?',
                 (ex_id, eff_fac, user[1]),
-            )
+            ).fetchone()
+            if deleted_row:
+                conn.execute(
+                    'DELETE FROM session_exams WHERE id = ? AND (faculty = ? OR faculty = "") AND group_name = ?',
+                    (ex_id, eff_fac, user[1]),
+                )
+        if deleted_row:
+            _remember_session_undo(user[1], deleted_row)
         if back_tab:
             text, markup = build_session_manage_view(user[1], faculty_code=user[7], tab=back_tab, page=back_page)
         else:
             text, markup = build_session_view(user[1], faculty_code=user[7], can_edit=can_edit)
+        safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
+        return
+
+    if data == 'sess_undo_del':
+        undo_row = _get_session_undo(user[1])
+        if not undo_row:
+            text, markup = build_session_view(user[1], faculty_code=user[7], can_edit=can_edit)
+            safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
+            return
+        _clear_session_undo(user[1])
+        try:
+            with db_connection() as conn:
+                conn.execute(
+                    'INSERT OR REPLACE INTO session_exams '
+                    '(id, faculty, group_name, exam_date, exam_time, subject_name, exam_type, teacher, room, added_by, created_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    tuple(undo_row),
+                )
+        except Exception as e_undo:
+            print(f'Ошибка отмены удаления сессии: {e_undo}')
+        tab_u = 'consult' if _is_consultation_event(undo_row[6]) else 'exams'
+        text, markup = build_session_manage_view(user[1], faculty_code=user[7], tab=tab_u, page=0)
         safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
         return

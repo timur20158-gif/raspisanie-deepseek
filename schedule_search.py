@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import re
+import threading
 from telebot.apihelper import ApiTelegramException
 from telebot.types import (
     InlineKeyboardButton,
@@ -51,7 +52,46 @@ from core import (
     sync_username,
     tg_visible_len_utf16,
     truncate_html_safe,
+    update_html_view,
 )
+
+
+_BASE_WEEK_CACHE = {}
+_BASE_WEEK_CACHE_LOCK = threading.Lock()
+
+
+def _get_base_week_rows(fac_filter, course, group_name, week_number):
+    """Кэширует базовые пары группы на учебную неделю (сбрасывается при перезагрузке расписания)."""
+    ver = getattr(core, 'SCHEDULE_CACHE_VERSION', 0)
+    try:
+        key = (ver, fac_filter, int(course or 0), group_name, int(week_number or 0))
+    except (TypeError, ValueError):
+        key = (ver, fac_filter, 0, group_name, week_number)
+    with _BASE_WEEK_CACHE_LOCK:
+        cached = _BASE_WEEK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with db_connection() as conn:
+        rows = conn.execute(
+            'SELECT s.day_of_week, s.time_slot, s.subject_name, s.lesson_type, s.teacher, s.room, s.weeks_raw '
+            'FROM schedules s '
+            'JOIN schedule_weeks sw ON s.id = sw.schedule_id '
+            'WHERE s.faculty = ? AND s.course_number = ? AND s.group_name = ? '
+            'AND sw.week_number = ? '
+            'ORDER BY s.time_slot ASC, s.id ASC',
+            (fac_filter, course, group_name, week_number),
+        ).fetchall()
+    with _BASE_WEEK_CACHE_LOCK:
+        if len(_BASE_WEEK_CACHE) > 600:
+            for old_key in list(_BASE_WEEK_CACHE.keys())[:300]:
+                _BASE_WEEK_CACHE.pop(old_key, None)
+        _BASE_WEEK_CACHE[key] = rows
+    return rows
+
+
+def clear_schedule_cache():
+    with _BASE_WEEK_CACHE_LOCK:
+        _BASE_WEEK_CACHE.clear()
 
 
 def get_day_lessons_for_date(target_date, course, group_name, faculty_code=None):
@@ -61,30 +101,9 @@ def get_day_lessons_for_date(target_date, course, group_name, faculty_code=None)
     week_number, day_name = get_current_week_and_day(target_date, faculty_code=faculty_code)
     date_str = target_date.strftime('%d.%m.%Y')
 
+    cached_rows = _get_base_week_rows(eff_fac, course, group_name, week_number) if week_number > 0 else []
     with db_connection() as conn:
         cursor = conn.cursor()
-        if faculty_code:
-            cursor.execute(
-                'SELECT s.time_slot, s.subject_name, s.lesson_type '
-                'FROM schedules s '
-                'JOIN schedule_weeks sw ON s.id = sw.schedule_id '
-                'WHERE s.faculty = ? AND s.course_number = ? AND s.group_name = ? '
-                'AND s.day_of_week = ? AND sw.week_number = ? '
-                'ORDER BY s.time_slot ASC, s.id ASC',
-                (faculty_code, course, group_name, day_name, week_number),
-            )
-        else:
-            cursor.execute(
-                'SELECT s.time_slot, s.subject_name, s.lesson_type '
-                'FROM schedules s '
-                'JOIN schedule_weeks sw ON s.id = sw.schedule_id '
-                'WHERE s.course_number = ? AND s.group_name = ? '
-                'AND s.day_of_week = ? AND sw.week_number = ? '
-                'ORDER BY s.time_slot ASC, s.id ASC',
-                (course, group_name, day_name, week_number),
-            )
-        all_rows = cursor.fetchall()
-
         cursor.execute(
             'SELECT time_slot FROM cancelled_lessons '
             'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND target_date = ?',
@@ -99,6 +118,10 @@ def get_day_lessons_for_date(target_date, course, group_name, faculty_code=None)
             (eff_fac, group_name, date_str),
         )
         replacements = cursor.fetchall()
+
+    all_rows = [
+        (r[1], r[2], r[3]) for r in cached_rows if r[0] == day_name
+    ]
 
     replaced_slots = {r_time for r_time, _ in replacements}
     slot_map = {}
@@ -434,6 +457,119 @@ def get_next_pair_status_text(course, group_name, faculty_code=None, viewer_user
     )
 
 
+def get_today_dashboard_text(course, group_name, faculty_code=None, viewer_user_id=None):
+    """Краткий дашборд «Сегодня»: текущая/следующая пара, замены и ближайшее ДЗ."""
+    if not faculty_code:
+        _, faculty_code = find_course_and_faculty_by_group(group_name)
+    eff_fac = faculty_code or infer_faculty_by_group(group_name)
+    now_dt = now_local()
+    today = now_dt.date()
+    today_str = today.strftime('%d.%m.%Y')
+    fac_short = get_faculty_short(eff_fac)
+
+    slot_map, _subjects_today = get_day_lessons_for_date(now_dt, course, group_name, faculty_code=eff_fac)
+    pair_count_today = len([1 for _p, subs in slot_map.items() if subs])
+
+    with db_connection() as conn:
+        c = conn.cursor()
+        c.execute(
+            'SELECT time_slot FROM cancelled_lessons '
+            'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND target_date = ?',
+            (eff_fac, group_name, today_str),
+        )
+        cancelled_today = [r[0] for r in c.fetchall()]
+        c.execute(
+            'SELECT time_slot, subject_info FROM replacements '
+            'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND target_date = ? '
+            'ORDER BY time_slot ASC, id ASC',
+            (eff_fac, group_name, today_str),
+        )
+        repl_today = c.fetchall()
+        c.execute(
+            'SELECT id, target_date, subject_name, hw_text, photo_file_id, doc_file_id, doc_file_name '
+            'FROM homeworks WHERE (faculty = ? OR faculty = "") AND group_name = ? ORDER BY id ASC',
+            (eff_fac, group_name),
+        )
+        hw_rows = c.fetchall()
+    done_ids = _get_done_hw_ids_safe(viewer_user_id, [h[0] for h in hw_rows])
+
+    nearest_hw = None
+    for hw_id, hw_date, hw_subj, hw_text, hw_photo, hw_doc, hw_doc_name in hw_rows:
+        try:
+            d_obj = datetime.strptime(str(hw_date), '%d.%m.%Y').date()
+        except ValueError:
+            continue
+        if d_obj < today or hw_id in done_ids:
+            continue
+        if nearest_hw is None or d_obj < nearest_hw[0]:
+            nearest_hw = (d_obj, hw_id, hw_subj, hw_text, hw_date, bool(hw_photo or hw_doc))
+    nearest_today_hw = None
+    for hw_id, hw_date, hw_subj, hw_text, hw_photo, hw_doc, hw_doc_name in hw_rows:
+        if str(hw_date) == today_str:
+            nearest_today_hw = (hw_id, hw_subj, hw_text, bool(hw_photo or hw_doc), hw_id in done_ids)
+            break
+
+    pair_text, target_off = get_next_pair_status_text(
+        course, group_name, faculty_code=eff_fac, viewer_user_id=viewer_user_id
+    )
+    text = (
+        f'📅 <b>СЕГОДНЯ</b> • <i>{DAYS_RUS[now_dt.weekday()]}, {today_str}</i>\n'
+        f'<blockquote>🏛 {esc(fac_short)}  •  🎓 {esc(group_name)}\n'
+        f'📚 Пар сегодня: <b>{pair_count_today}</b>'
+    )
+    if nearest_today_hw:
+        hw_id, hw_subj, hw_text, has_att, is_done = nearest_today_hw
+        text += (
+            f'\n📝 ДЗ на сегодня: <b>{esc(short_text(hw_subj, 28))}</b>'
+            f'{" ✅" if is_done else ""}'
+        )
+    text += '</blockquote>\n\n'
+
+    if repl_today or cancelled_today:
+        text += '⚡ <b>Изменения на сегодня:</b>\n'
+        for r_time, r_subj in repl_today:
+            text += f'🔄 {format_pair_prefix(r_time)} → <b>{esc(short_text(r_subj, 60))}</b>\n'
+        for c_time in cancelled_today:
+            text += f'🚫 {format_pair_prefix(c_time)} — <i>отменена</i>\n'
+        text += '\n'
+
+    text += pair_text or ''
+    if nearest_hw:
+        d_obj, hw_id, hw_subj, hw_text, hw_date, has_att = nearest_hw
+        days_left = (d_obj - today).days
+        when_lbl = 'сегодня' if days_left == 0 else ('завтра' if days_left == 1 else f'через {days_left} дн.')
+        body = esc(short_text(hw_text, 60)) if hw_text else '<i>(см. вложение)</i>'
+        text += (
+            f'\n\n📚 <b>Ближайшее ДЗ:</b> {esc(hw_subj)} <i>({when_lbl}, {hw_date[:5]})</i>'
+            f'{" 📎" if has_att else ""}\n📝 {body}'
+        )
+    return text.strip(), target_off
+
+
+def build_today_dashboard_keyboard(viewer_user_id=None):
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        InlineKeyboardButton('📅 Весь день', callback_data='date_0'),
+        InlineKeyboardButton('⏭ Завтра', callback_data='date_1'),
+    )
+    kb.row(
+        InlineKeyboardButton('🗓 Неделя', callback_data='week_0'),
+        InlineKeyboardButton('🔄 Обновить', callback_data='today_dash'),
+    )
+    if viewer_user_id is not None:
+        kb.row(InlineKeyboardButton('🚪 Свободные аудитории', callback_data='search_rooms'))
+    return kb
+
+
+def send_today_dashboard(chat_id, course, group_name, faculty_code=None, viewer_user_id=None):
+    text, _target_off = get_today_dashboard_text(
+        course, group_name, faculty_code=faculty_code, viewer_user_id=viewer_user_id
+    )
+    is_chill = any(k in text for k in ('свернулся калачиком', 'пар на этот день нет', 'внезапный выходной', 'все пары на сегодня уже закончились'))
+    art_key = pick_schedule_mascot_art(now_local(), course, group_name, faculty_code=faculty_code, is_chill=is_chill)
+    send_mascot_art(chat_id, art_key, text, reply_markup=build_today_dashboard_keyboard(viewer_user_id))
+
+
 def build_schedule_ics_bytes(course, group_name, faculty_code=None, days_ahead=14):
     """Формирует .ics календарь ближайших занятий группы (с учётом замен, отмен и ДЗ)."""
     if not faculty_code:
@@ -522,20 +658,14 @@ def get_schedule_text(target_date, course, group_name, faculty_code=None, viewer
     date_str = target_date.strftime('%d.%m.%Y')
     fac_short = get_faculty_short(faculty_code or 'ЕМФ')
 
+    fac_filter = faculty_code or infer_faculty_by_group(group_name)
+    cached_rows = _get_base_week_rows(fac_filter, course, group_name, week_number) if week_number > 0 else []
+    all_rows = [
+        (r[1], r[2], r[3], r[4], r[5], r[6]) for r in cached_rows if r[0] == day_name
+    ]
+
     with db_connection() as conn:
         cursor = conn.cursor()
-        fac_filter = faculty_code or infer_faculty_by_group(group_name)
-        cursor.execute(
-            'SELECT s.time_slot, s.subject_name, s.lesson_type, s.teacher, s.room, s.weeks_raw '
-            'FROM schedules s '
-            'JOIN schedule_weeks sw ON s.id = sw.schedule_id '
-            'WHERE s.faculty = ? AND s.course_number = ? AND s.group_name = ? '
-            'AND s.day_of_week = ? AND sw.week_number = ? '
-            'ORDER BY s.time_slot ASC, s.id ASC',
-            (fac_filter, course, group_name, day_name, week_number),
-        )
-        all_rows = cursor.fetchall()
-
         cursor.execute(
             'SELECT time_slot FROM cancelled_lessons '
             'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND target_date = ?',
@@ -705,21 +835,14 @@ def get_week_schedule_text(target_date, course, group_name, faculty_code=None):
     date_strs = [d[2] for d in valid_days]
     d_placeholders = ','.join('?' * len(date_strs))
 
+    cached_week_rows = _get_base_week_rows(fac_filter, course, group_name, week_number)
+    sched_by_day = {}
+    for r in cached_week_rows:
+        d_name, t_slot, subj, l_type, teacher, room = r[0], r[1], r[2], r[3], r[4], r[5]
+        sched_by_day.setdefault(d_name, []).append((t_slot, subj, l_type, teacher, room))
+
     with db_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute(
-            'SELECT s.day_of_week, s.time_slot, s.subject_name, s.lesson_type, s.teacher, s.room '
-            'FROM schedules s '
-            'JOIN schedule_weeks sw ON s.id = sw.schedule_id '
-            'WHERE s.faculty = ? AND s.course_number = ? AND s.group_name = ? '
-            'AND sw.week_number = ? '
-            'ORDER BY s.time_slot ASC, s.id ASC',
-            (fac_filter, course, group_name, week_number),
-        )
-        sched_by_day = {}
-        for d_name, t_slot, subj, l_type, teacher, room in cursor.fetchall():
-            sched_by_day.setdefault(d_name, []).append((t_slot, subj, l_type, teacher, room))
-
         cursor.execute(
             f'SELECT target_date, time_slot FROM cancelled_lessons '
             f'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND target_date IN ({d_placeholders})',
@@ -1857,7 +1980,7 @@ def inline_schedule_handler(inline_query):
 
 
 @bot.callback_query_handler(
-    func=lambda call: call.data in ('search_back', 'search_teacher', 'search_rooms', 'tsearch_pick_all')
+    func=lambda call: call.data in ('search_back', 'search_teacher', 'search_rooms', 'tsearch_pick_all', 'today_dash')
     or call.data.startswith(('date_', 'week_', 'tsearch_', 'freerooms_'))
 )
 def handle_schedule_and_search_callbacks(call):
@@ -1875,6 +1998,31 @@ def handle_schedule_and_search_callbacks(call):
 
     if data == 'search_back':
         open_search_menu(chat_id, msg_id)
+        return
+
+    if data == 'today_dash':
+        if int(chat_id) < 0:
+            binding = get_group_chat_binding(chat_id)
+            if not binding or not is_group_valid(binding[0], binding[1], binding[2]):
+                return
+            fac_code, course, group_name = binding
+            viewer_uid = None
+        else:
+            user = get_user_data(user_id)
+            if not user or not is_group_valid(user[7], user[0], user[1]):
+                bot.send_message(
+                    chat_id,
+                    '👇 Сначала выбери свой <b>факультет</b> и группу:',
+                    reply_markup=build_faculty_keyboard(),
+                    parse_mode='HTML',
+                )
+                return
+            course, group_name, fac_code = user[0], user[1], user[7]
+            viewer_uid = user_id
+        dash_text, _dash_off = get_today_dashboard_text(
+            course, group_name, faculty_code=fac_code, viewer_user_id=viewer_uid
+        )
+        update_html_view(call.message, dash_text, build_today_dashboard_keyboard(viewer_uid))
         return
 
     if data == 'search_teacher':

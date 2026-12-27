@@ -101,6 +101,35 @@
     .error-box { background: rgba(229,72,77,.1); color: #b42e33; border: 1px solid rgba(229,72,77,.25); border-radius: 14px; padding: 14px; font-size: 13.5px; line-height: 1.45; }
     .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: rgba(20,35,58,.92); color: #fff; padding: 10px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: .2s; z-index: 50; }
     .toast.show { opacity: 1; bottom: 28px; }
+    .mini-btn { border: 1px solid var(--line); background: rgba(47,125,246,.08); color: var(--accent); border-radius: 9px; padding: 4px 8px; font-size: 11.5px; font-weight: 700; cursor: pointer; margin-left: 6px; }
+    .mini-btn.ghost { background: transparent; color: var(--hint); }
+    .mini-btn.danger { background: rgba(229,72,77,.1); color: var(--danger); }
+    .item-actions { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .item-actions .mini-btn { margin-left: 0; }
+    details.classes { margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 8px; }
+    details.classes summary { cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--accent); outline: none; }
+    .class-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: 12.5px; }
+    .class-row:last-child { border-bottom: none; }
+    .class-row .mark-btns { display: flex; gap: 4px; flex: 0 0 auto; }
+    .mark-btns button { border: 1px solid var(--line); background: var(--bg2); border-radius: 8px; padding: 4px 7px; font-size: 12px; cursor: pointer; }
+    .mark-btns button.active { border-color: var(--accent); background: rgba(47,125,246,.12); }
+    .room-chip { display: inline-block; padding: 6px 10px; border-radius: 10px; margin: 0 6px 6px 0; font-size: 12.5px; font-weight: 700; border: 1px solid var(--line); background: var(--bg2); }
+    .room-chip.free { color: #1a8f62; border-color: rgba(31,169,113,.3); background: rgba(31,169,113,.08); }
+    .room-chip.busy { color: #c0393e; border-color: rgba(229,72,77,.25); background: rgba(229,72,77,.06); }
+    .seg-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .seg-btn { flex: 1 1 auto; border: 1px solid var(--line); background: var(--bg2); color: var(--text); border-radius: 11px; padding: 8px 10px; font-size: 12.5px; font-weight: 700; cursor: pointer; }
+    .seg-btn.active { background: var(--accent); color: #fff; border-color: transparent; }
+    .modal-back { position: fixed; inset: 0; background: rgba(10,20,35,.55); z-index: 100; display: none; align-items: flex-end; justify-content: center; }
+    .modal-back.show { display: flex; }
+    .modal { background: var(--bg2); color: var(--text); width: 100%; max-width: 560px; border-radius: 20px 20px 0 0; padding: 18px 16px 22px; }
+    .modal h3 { margin: 0 0 12px; font-size: 16px; }
+    .modal label { display: block; font-size: 12px; color: var(--hint); margin: 10px 0 4px; }
+    .modal textarea, .modal input { width: 100%; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; font-size: 14px; background: var(--bg); color: var(--text); font-family: inherit; }
+    .modal textarea { min-height: 92px; resize: vertical; }
+    .modal-actions { display: flex; gap: 8px; margin-top: 14px; }
+    .modal-actions button { flex: 1; border: none; border-radius: 12px; padding: 11px; font-size: 14px; font-weight: 700; cursor: pointer; }
+    .modal-actions .save { background: var(--accent); color: #fff; }
+    .modal-actions .cancel { background: rgba(107,122,144,.15); color: var(--text); }
   </style>
 </head>
 <body>
@@ -119,6 +148,7 @@
       <button class="tab" data-tab="deadlines">⏳ Дедлайны</button>
       <button class="tab" data-tab="archive">🗄 Архив ДЗ</button>
       <button class="tab" data-tab="attendance">🎯 Посещаемость</button>
+      <button class="tab" data-tab="rooms">🚪 Аудитории</button>
     </nav>
 
     <div id="loader" class="loading"><div class="spinner"></div><span>Яша загружает данные…</span></div>
@@ -129,13 +159,27 @@
     <section class="section" id="sec-deadlines"></section>
     <section class="section" id="sec-archive"></section>
     <section class="section" id="sec-attendance"></section>
+    <section class="section" id="sec-rooms"></section>
     <div class="footer-note" id="footerNote"></div>
   </main>
+  <div class="modal-back" id="modalBack">
+    <div class="modal">
+      <h3 id="modalTitle">Редактирование ДЗ</h3>
+      <label for="modalDate">Дедлайн (ДД.ММ.ГГГГ)</label>
+      <input id="modalDate" type="text" placeholder="15.12.2026">
+      <label for="modalText">Текст задания</label>
+      <textarea id="modalText" placeholder="Введите текст задания…"></textarea>
+      <div class="modal-actions">
+        <button class="cancel" id="modalCancel">Отмена</button>
+        <button class="save" id="modalSave">Сохранить</button>
+      </div>
+    </div>
+  </div>
   <div class="toast" id="toast"></div>
 
   <script>
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-    const state = { data: null, tab: 'schedule', weekOffset: 0, archiveQuery: '', archiveTimer: null };
+    const state = { data: null, tab: 'schedule', weekOffset: 0, archiveQuery: '', archiveTimer: null, roomsDay: 0, roomsPair: 1, roomsData: null, editHwId: null, hwMap: {} };
     const $ = (id) => document.getElementById(id);
 
     function esc(s) {
@@ -210,7 +254,7 @@
 
     function renderCurrentTab() {
       if (!state.data) return;
-      ({ schedule: renderSchedule, session: renderSession, deadlines: renderDeadlines, archive: renderArchive, attendance: renderAttendance }[state.tab])();
+      ({ schedule: renderSchedule, session: renderSession, deadlines: renderDeadlines, archive: renderArchive, attendance: renderAttendance, rooms: renderRooms }[state.tab])();
     }
 
     function renderSchedule() {
@@ -321,7 +365,9 @@
       </div>`);
       html.push('<div class="card"><div class="card-title">📚 Домашка</div>');
       if (!d.homeworks.length) html.push('<div class="empty"><span class="e-emoji">✨</span>Дедлайнов по домашке нет.</div>');
+      const canEdit = !!(state.data.user && state.data.user.can_edit_hw);
       d.homeworks.forEach((e) => {
+        state.hwMap[e.id] = e;
         const marks = (e.done ? ' <span class="badge green">✅ сделано</span>' : '') +
           (e.has_attach ? ' <span class="badge blue">📎</span>' : '') +
           (e.has_queue ? ' <span class="badge gray">📋</span>' : '');
@@ -330,6 +376,10 @@
           <div class="li-body">
             <div class="li-title">${esc(e.subject)} <span class="badge ${urgencyClass(e.days_left)}">${esc(dayLabel(e.days_left))}</span>${marks}</div>
             <div class="li-sub">${esc(e.date)}${e.text ? ' • ' + esc(e.text) : ''}</div>
+            <div class="item-actions">
+              <button class="mini-btn" onclick="markHw(${e.id}, ${e.done ? 'false' : 'true'})">${e.done ? '↩️ Снять отметку' : '✅ Сделал'}</button>
+              ${canEdit ? `<button class="mini-btn ghost" onclick="openEditHwById(${e.id})">✏️ Изменить</button>` : ''}
+            </div>
           </div>
         </div>`);
       });
@@ -376,7 +426,9 @@
       if (!a.items.length) {
         html.push(`<div class="empty"><span class="e-emoji">${a.query ? '🤷' : '✨'}</span>${a.query ? 'По запросу ничего не нашлось.' : 'Прошедших ДЗ пока нет.'}</div>`);
       }
+      const canEdit = !!(state.data.user && state.data.user.can_edit_hw);
       a.items.forEach((e) => {
+        state.hwMap[e.id] = e;
         const marks = (e.done ? ' <span class="badge green">✅</span>' : ' <span class="badge orange">⏳</span>') +
           (e.has_attach ? ' <span class="badge blue">📎</span>' : '') +
           (e.has_queue ? ' <span class="badge gray">📋</span>' : '');
@@ -385,6 +437,10 @@
           <div class="li-body">
             <div class="li-title">${esc(e.subject)}${marks}</div>
             <div class="li-sub">${esc(e.date)}${e.text ? ' • ' + esc(e.text) : ''}${e.doc_name ? ' • 📎 ' + esc(e.doc_name) : ''}</div>
+            <div class="item-actions">
+              <button class="mini-btn" onclick="markHw(${e.id}, ${e.done ? 'false' : 'true'})">${e.done ? '↩️ Снять отметку' : '✅ Сделал'}</button>
+              ${canEdit ? `<button class="mini-btn ghost" onclick="openEditHwById(${e.id})">✏️ Изменить</button>` : ''}
+            </div>
           </div>
         </div>`);
       });
@@ -434,6 +490,13 @@
       </div>`);
       (a.subjects || []).forEach((s) => {
         const pct = s.pct == null ? 0 : s.pct;
+        const classes = (s.classes || []).map((c) => {
+          const btns = [['1', '✅', 'present'], ['2', '❌', 'absent'], ['3', '📄', 'excused']].map(([code, ic, st]) =>
+            `<button class="${c.status === st ? 'active' : ''}" onclick="setAttMark('${esc(s.hash)}','${esc(c.date_key)}','${esc(c.slot_key)}','${code}')">${ic}</button>`
+          ).join('');
+          const timeLbl = c.time + (c.pair_num ? ` • ${c.pair_num} пара` : '');
+          return `<div class="class-row"><span>${esc(c.date)} • ${esc(timeLbl)}</span><span class="mark-btns">${btns}</span></div>`;
+        }).join('');
         html.push(`<div class="card">
           <div class="att-subj-top">
             <div class="att-subj-name">${esc(s.name)}</div>
@@ -442,13 +505,124 @@
           <div class="progress"><i style="width:${pct}%"></i></div>
           <div class="muted">✅ ${s.attended} из ${s.counted_total} • ❌ ${s.absent} • 📄 ${s.excused} • впереди ${s.future}</div>
           <div class="muted" style="margin-top:5px">${esc(adviceText(s))}</div>
+          ${classes ? `<details class="classes"><summary>🗂 Отметить пары (${(s.classes || []).length})</summary>${classes}</details>` : ''}
         </div>`);
       });
       if (!(a.subjects || []).length) {
         html.push('<div class="card"><div class="empty"><span class="e-emoji">📭</span>Расписание группы пока не загружено.</div></div>');
       }
-      html.push('<div class="card"><div class="muted">✍️ Отмечай пропуски в Telegram-боте: <b>📊 Учёба → Посещаемость</b>. Все непройденные отметки считаются посещением.</div></div>');
+      html.push('<div class="card"><div class="muted">✍️ Отмечай только пропуски — остальные пары автоматически считаются посещёнными. Изменения сохраняются сразу.</div></div>');
       $('sec-attendance').innerHTML = html.join('');
+    }
+
+    async function apiAction(payload) {
+      if (!tg || !tg.initData) { showToast('Открой через Telegram'); return { ok: false }; }
+      try {
+        const url = new URL('api/webapp/action', window.location.href).toString();
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initData: tg.initData, ...payload }),
+        });
+        const data = await resp.json();
+        if (!data.ok) showToast(data.message || 'Не удалось выполнить действие');
+        return data;
+      } catch (e) {
+        showToast('Ошибка соединения');
+        return { ok: false };
+      }
+    }
+
+    async function markHw(id, done) {
+      const res = await apiAction({ action: 'mark_hw', hw_id: id, done: !!done });
+      if (res.ok) {
+        showToast(res.message || 'Готово');
+        await loadData({ silent: true });
+      }
+    }
+    function openEditHwById(id) {
+      const e = state.hwMap[id];
+      if (!e) return;
+      state.editHwId = id;
+      $('modalDate').value = e.date || '';
+      $('modalText').value = e.text || '';
+      $('modalBack').classList.add('show');
+    }
+    function closeEditModal() { $('modalBack').classList.remove('show'); state.editHwId = null; }
+    async function saveEditHw() {
+      if (!state.editHwId) return;
+      const res = await apiAction({
+        action: 'edit_hw',
+        hw_id: state.editHwId,
+        text: $('modalText').value,
+        date: $('modalDate').value,
+      });
+      if (res.ok) {
+        showToast(res.message || 'Сохранено');
+        closeEditModal();
+        await loadData({ silent: true });
+      }
+    }
+    $('modalCancel').addEventListener('click', closeEditModal);
+    $('modalSave').addEventListener('click', saveEditHw);
+    $('modalBack').addEventListener('click', (e) => { if (e.target === $('modalBack')) closeEditModal(); });
+
+    async function setAttMark(hash, d, s, st) {
+      const res = await apiAction({ action: 'att_set', hash, d, s, st });
+      if (res.ok) {
+        showToast(res.message || 'Статус обновлён');
+        await loadData({ silent: true });
+      }
+    }
+
+    function renderRooms() {
+      const html = [];
+      html.push(`<div class="card">
+        <div class="card-title">🚪 Свободные аудитории</div>
+        <div class="muted">Выбери день и пару — покажу свободные и занятые кабинеты${state.data.user.faculty ? ' • 🏛 ' + esc(state.data.user.faculty) : ''}.</div>
+        <div class="seg-row" style="margin-top:10px">
+          ${[0, 1, 2].map((d) => `<button class="seg-btn ${state.roomsDay === d ? 'active' : ''}" onclick="setRoomsDay(${d})">${['Сегодня', 'Завтра', 'Послезавтра'][d]}</button>`).join('')}
+        </div>
+        <div class="seg-row">
+          ${[1, 2, 3, 4, 5, 6].map((p) => `<button class="seg-btn ${state.roomsPair === p ? 'active' : ''}" onclick="setRoomsPair(${p})">${p} пара</button>`).join('')}
+        </div>
+        <div id="roomsResult"><div class="loading"><div class="spinner"></div><span>Загружаю аудитории…</span></div></div>
+      </div>`);
+      $('sec-rooms').innerHTML = html.join('');
+      loadRooms();
+    }
+    function setRoomsDay(d) { state.roomsDay = d; state.roomsData = null; renderRooms(); }
+    function setRoomsPair(p) { state.roomsPair = p; state.roomsData = null; renderRooms(); }
+    async function loadRooms() {
+      const initData = tg && tg.initData ? tg.initData : '';
+      if (!initData) return;
+      try {
+        const params = new URLSearchParams({ initData, day: String(state.roomsDay), pair: String(state.roomsPair) });
+        const resp = await fetch(new URL('api/webapp/rooms', window.location.href).toString() + '?' + params.toString(), { cache: 'no-store' });
+        const data = await resp.json();
+        state.roomsData = data;
+        const box = $('roomsResult');
+        if (!box) return;
+        if (!data.ok) {
+          box.innerHTML = `<div class="error-box">${esc(data.message || 'Не удалось загрузить аудитории')}</div>`;
+          return;
+        }
+        const freeHtml = (data.free || []).length
+          ? data.free.map((r) => `<span class="room-chip free">${esc(r)}</span>`).join('')
+          : '<div class="muted">Свободных аудиторий не найдено.</div>';
+        const busyHtml = (data.busy || []).length
+          ? data.busy.map((r) => `<span class="room-chip busy">${esc(r)}</span>`).join('')
+          : '<div class="muted">Занятых аудиторий нет.</div>';
+        box.innerHTML = `
+          <div class="muted" style="margin-bottom:8px">${esc(data.day_label)} • ${esc(data.day_name)}, ${esc(data.date)} • ${esc(data.week_label)} • ${esc(data.time_label)}</div>
+          <div class="card-title" style="font-size:13.5px">✅ Свободны</div>
+          <div style="margin-bottom:10px">${freeHtml}</div>
+          <div class="card-title" style="font-size:13.5px">🔴 Заняты</div>
+          <div>${busyHtml}</div>`;
+      } catch (e) {
+        const box = $('roomsResult');
+        if (box) box.innerHTML = `<div class="error-box">Ошибка загрузки: ${esc(e.message || e)}</div>`;
+      }
     }
 
     loadData();

@@ -274,6 +274,7 @@ def _mailing_worker():
         except Exception as e:
             print(f'Ошибка в фоновом потоке рассылки: {e}')
             try:
+                log_error_event('mailing_worker', e, f'user_id={task.get("user_id")}')
                 _record_broadcast_task_result(task, 'error')
             except Exception:
                 pass
@@ -674,6 +675,17 @@ def cleanup_old_db_records(retention_days=365):
         bcast_cutoff = (now_local() - timedelta(days=180)).strftime('%Y-%m-%d %H:%M:%S')
         cursor.execute('DELETE FROM broadcast_jobs WHERE created_at < ?', (bcast_cutoff,))
         cursor.execute('DELETE FROM broadcast_deliveries WHERE job_id NOT IN (SELECT id FROM broadcast_jobs)')
+        # Ротация резервных копий импорта и журнала ошибок
+        try:
+            imp_cutoff = (now_local() - timedelta(days=90)).strftime('%Y-%m-%d %H:%M:%S')
+            cursor.execute('DELETE FROM import_backups WHERE undone = 1 OR created_at < ?', (imp_cutoff,))
+        except Exception:
+            pass
+        try:
+            err_cutoff = (now_local() - timedelta(days=90)).strftime('%Y-%m-%d %H:%M:%S')
+            cursor.execute('DELETE FROM error_log WHERE created_at < ?', (err_cutoff,))
+        except Exception:
+            pass
         cursor.execute('PRAGMA optimize')
     try:
         wal_conn = sqlite3.connect(DB_PATH, timeout=30.0)
@@ -965,6 +977,16 @@ def init_db():
             'payload_json TEXT, '
             'undone INTEGER DEFAULT 0)'
         )
+        cursor.execute(
+            'CREATE TABLE IF NOT EXISTS error_log ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'created_at TEXT, '
+            'source TEXT DEFAULT "", '
+            'message TEXT DEFAULT "", '
+            'context TEXT DEFAULT "", '
+            'traceback TEXT DEFAULT "")'
+        )
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_error_log_ts ON error_log(created_at)')
 
         cursor.execute(
             'CREATE TABLE IF NOT EXISTS daily_stats ('
@@ -2755,3 +2777,34 @@ def get_broadcast_report(job_id):
 
 def get_webapp_url():
     return (os.getenv('WEBAPP_URL') or '').strip()
+
+
+def log_error_event(source, error, context=''):
+    """Пишет ошибку в errors.log и таблицу error_log (не роняя основной сценарий)."""
+    try:
+        import traceback as _tb
+        if isinstance(error, BaseException):
+            msg = f'{type(error).__name__}: {error}'
+            tb_text = ''.join(_tb.format_exception(type(error), error, error.__traceback__))
+        else:
+            msg = str(error or '')
+            tb_text = ''
+        stamp = now_local().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            log_path = os.path.join(DATA_DIR, 'errors.log')
+            with open(log_path, 'a', encoding='utf-8') as lf:
+                lf.write(f'[{stamp}] {source}: {msg}')
+                if context:
+                    lf.write(f' | {context}')
+                lf.write('\n')
+                if tb_text:
+                    lf.write(tb_text[:2000] + '\n')
+        except Exception:
+            pass
+        with db_connection() as conn:
+            conn.execute(
+                'INSERT INTO error_log (created_at, source, message, context, traceback) VALUES (?, ?, ?, ?, ?)',
+                (stamp, str(source or '')[:80], msg[:500], str(context or '')[:1000], tb_text[:2500]),
+            )
+    except Exception:
+        pass

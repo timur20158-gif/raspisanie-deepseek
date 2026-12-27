@@ -110,6 +110,7 @@ from schedule_search import (
     get_schedule_text,
     open_search_menu,
     process_teacher_search,
+    send_today_dashboard,
     send_week_schedule_message,
 )
 
@@ -191,6 +192,7 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         markup.add(InlineKeyboardButton('📱 Открыть Mini App', web_app=WebAppInfo(url=_webapp_url)))
     markup.add(
         InlineKeyboardButton('🏛 Сменить факультет / группу', callback_data='settings_change_group'),
+        InlineKeyboardButton('❓ Как пользоваться ботом', callback_data='help_menu'),
         InlineKeyboardButton('📩 Сообщить об ошибке', callback_data='settings_report_bug'),
         InlineKeyboardButton('🔄 Обновить главное меню', callback_data='settings_restart'),
     )
@@ -267,6 +269,108 @@ def _open_calendar_menu(chat_id, user_obj, message_id=None, call_message=None):
     if _webapp_url and _webapp_url.startswith('https://'):
         markup.add(InlineKeyboardButton('📱 Открыть Mini App', web_app=WebAppInfo(url=_webapp_url)))
     markup.add(InlineKeyboardButton('🔙 Назад в настройки', callback_data='settings_back_main'))
+    if call_message is not None:
+        update_html_view(call_message, text, markup)
+    elif message_id:
+        safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
+    else:
+        bot.send_message(chat_id, text, reply_markup=markup, parse_mode='HTML')
+
+
+HELP_TOPICS = {
+    'schedule': (
+        '📅 <b>РАСПИСАНИЕ</b>\n\n'
+        '<blockquote>• <b>Сегодня</b> — мини-дашборд: текущая или следующая пара, замены, '
+        'ближайшее ДЗ и количество пар на день.\n'
+        '• <b>Весь день</b> — полное расписание с преподавателями, аудиториями и ДЗ.\n'
+        '• <b>Завтра</b> и <b>Неделя</b> — расписание на будущие дни.\n'
+        '• 🔄 <b>Замены и отмены</b> выделяются прямо в тексте.</blockquote>'
+    ),
+    'hw': (
+        '📚 <b>ДОМАШКА И АРХИВ</b>\n\n'
+        '<blockquote>• В «📚 Домашка» смотри задания на сегодня, завтра, неделю или все сразу.\n'
+        '• Под каждым заданием есть кнопка <b>«✅ Сделал»</b> — отметка личная, одногруппники её не видят.\n'
+        '• <b>«🗑 Архив ДЗ»</b> — прошедшие и сданные задания. Там есть поиск по предмету, '
+        'преподавателю, дате и файлу, фильтр вложений и сортировка.\n'
+        '• Староста и админ могут добавлять, редактировать и переносить дедлайн ДЗ.</blockquote>'
+    ),
+    'session': (
+        '🎓 <b>СЕССИЯ</b>\n\n'
+        '<blockquote>• Экран сессии показывает экзамены, зачёты и консультации с обратным отсчётом.\n'
+        '• <b>«📲 В календарь (.ics)»</b> — добавить события сессии в Google / Apple Календарь.\n'
+        '• Староста и админ видят кнопку <b>«🗂 Управление сессией»</b>: там отдельные вкладки '
+        'экзаменов/зачётов и консультаций, добавление и безопасное удаление с подтверждением.</blockquote>'
+    ),
+    'attendance': (
+        '🎯 <b>ПОСЕЩАЕМОСТЬ</b>\n\n'
+        '<blockquote>• Все прошедшие пары по умолчанию считаются посещёнными — отмечай только пропуски '
+        'или уважительные причины.\n'
+        '• В карточке предмета видно процент, сколько пар можно пропустить до цели и сколько нужно посетить.\n'
+        '• Цель по умолчанию — 70%, её можно изменить кнопкой «🎯 Изменить цель».\n'
+        '• <b>«📥 Экспорт в CSV»</b> — выгрузить таблицу посещаемости для Excel.</blockquote>'
+    ),
+    'settings': (
+        '⚙️ <b>НАСТРОЙКИ И УВЕДОМЛЕНИЯ</b>\n\n'
+        '<blockquote>• <b>🔔 Уведомления и рассылки</b> — отдельные тумблеры для замен, новых ДЗ, сессии, '
+        'утренней (07:00) и вечерней (18:00) рассылки.\n'
+        '• <b>📲 Календарь и экспорт</b> — расписание на 14 дней и дедлайны в формате .ics.\n'
+        '• <b>🏛 Сменить факультет / группу</b> — если перешёл на другой курс или направление.\n'
+        '• Mini App — визуальная неделя, сессия, архив и посещаемость в одном окне (если подключён).</blockquote>'
+    ),
+    'commands': (
+        '⌨️ <b>БЫСТРЫЕ КОМАНДЫ</b>\n\n'
+        '<blockquote>'
+        '/next — текущая или следующая пара\n'
+        '/today — дашборд «Сегодня»\n'
+        '/tomorrow — расписание на завтра\n'
+        '/week — расписание на неделю\n'
+        '/hw — домашние задания\n'
+        '/session — расписание сессии\n'
+        '/study — посещаемость и архив ДЗ\n'
+        '/archive — архив прошедших ДЗ\n'
+        '/search — поиск преподавателя и свободных аудиторий\n'
+        '/settings — настройки\n'
+        '/cancel — отменить текущее действие\n'
+        '</blockquote>'
+    ),
+}
+
+HELP_TOPIC_BUTTONS = [
+    ('schedule', '📅 Расписание'),
+    ('hw', '📚 Домашка и архив'),
+    ('session', '🎓 Сессия'),
+    ('attendance', '🎯 Посещаемость'),
+    ('settings', '⚙️ Настройки и уведомления'),
+    ('commands', '⌨️ Команды бота'),
+]
+
+
+def open_help_menu(chat_id, user_obj, message_id=None, call_message=None):
+    text = (
+        '❓ <b>ЦЕНТР ПОМОЩИ</b>\n\n'
+        '<blockquote>Коротко и по делу: выбери раздел, чтобы узнать, как им пользоваться.</blockquote>\n\n'
+        '<i>В любой момент можно вернуться сюда из «⚙️ Настройки → ❓ Как пользоваться ботом».</i>'
+    )
+    markup = InlineKeyboardMarkup(row_width=2)
+    btns = [
+        InlineKeyboardButton(lbl, callback_data=f'help_topic_{key}')
+        for key, lbl in HELP_TOPIC_BUTTONS
+    ]
+    for i in range(0, len(btns), 2):
+        markup.row(*btns[i:i + 2])
+    markup.row(InlineKeyboardButton('🔙 В настройки', callback_data='settings_back_main'))
+    if call_message is not None:
+        update_html_view(call_message, text, markup)
+    elif message_id:
+        safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
+    else:
+        bot.send_message(chat_id, text, reply_markup=markup, parse_mode='HTML')
+
+
+def open_help_topic(chat_id, topic, message_id=None, call_message=None):
+    text = HELP_TOPICS.get(topic) or HELP_TOPICS['commands']
+    markup = InlineKeyboardMarkup(row_width=1)
+    markup.add(InlineKeyboardButton('🔙 К разделам помощи', callback_data='help_menu'))
     if call_message is not None:
         update_html_view(call_message, text, markup)
     elif message_id:
@@ -404,26 +508,7 @@ def cmd_quick_actions(message):
         return
 
     if cmd == '/help':
-        bot.send_message(
-            message.chat.id,
-            '🐾 <b>Команды Яши в личке:</b>\n'
-            '<blockquote>'
-            '/next — текущая или следующая пара\n'
-            '/today — расписание на сегодня\n'
-            '/tomorrow — расписание на завтра\n'
-            '/week — расписание на неделю\n'
-            '/hw — домашние задания\n'
-            '/session — расписание сессии\n'
-            '/study — посещаемость и архив ДЗ\n'
-            '/archive — архив прошедших ДЗ\n'
-            '/search — поиск преподавателя или свободных аудиторий\n'
-            '/settings — настройки и профиль\n'
-            '/cancel — отменить текущее действие\n'
-            '</blockquote>\n\n'
-            '📊 <b>Учёба</b> — калькулятор посещаемости и архив ДЗ — '
-            'всегда доступна кнопкой в главном меню.',
-            parse_mode='HTML',
-        )
+        open_help_menu(message.chat.id, message.from_user)
         return
 
     clear_user_state(message.chat.id, keep_payload=True)
@@ -460,15 +545,8 @@ def cmd_quick_actions(message):
         _send_next_pair_view(message.chat.id, course, group_name, fac_code, viewer_user_id=message.from_user.id)
     elif cmd == '/today':
         log_stat_event('today')
-        text = get_schedule_text(now_local(), course, group_name, faculty_code=fac_code, viewer_user_id=message.from_user.id)
-        is_chill = any(k in text for k in ('свернулся калачиком', 'пар на этот день нет', 'внезапный выходной'))
-        finished_today = 'Все пары на сегодня уже закончились' in text
-        art_key = pick_schedule_mascot_art(now_local(), course, group_name, faculty_code=fac_code, is_chill=is_chill)
-        send_mascot_art(
-            message.chat.id,
-            art_key,
-            text,
-            reply_markup=get_pagination_keyboard(0, group_name, faculty_code=fac_code, has_finished_today=finished_today),
+        send_today_dashboard(
+            message.chat.id, course, group_name, faculty_code=fac_code, viewer_user_id=message.from_user.id
         )
     elif cmd == '/tomorrow':
         log_stat_event('tomorrow')
@@ -594,15 +672,8 @@ def handle_menu(message):
 
     if 'сегодня' in text_lower:
         log_stat_event('today')
-        text = get_schedule_text(now_local(), course, group_name, faculty_code=fac_code, viewer_user_id=user_id)
-        is_chill = any(k in text for k in ('свернулся калачиком', 'пар на этот день нет', 'внезапный выходной'))
-        finished_today = 'Все пары на сегодня уже закончились' in text
-        art_key = pick_schedule_mascot_art(now_local(), course, group_name, faculty_code=fac_code, is_chill=is_chill)
-        send_mascot_art(
-            user_id,
-            art_key,
-            text,
-            reply_markup=get_pagination_keyboard(0, group_name, faculty_code=fac_code, has_finished_today=finished_today),
+        send_today_dashboard(
+            user_id, course, group_name, faculty_code=fac_code, viewer_user_id=user_id
         )
         return
 
@@ -630,7 +701,7 @@ def handle_menu(message):
 
 @bot.callback_query_handler(
     func=lambda call: call.data in ('cancel_action', 'back_to_faculties')
-    or call.data.startswith(('sel_fac_', 'sel_course_', 'sel_group_', 'settings_'))
+    or call.data.startswith(('sel_fac_', 'sel_course_', 'sel_group_', 'settings_', 'help_'))
 )
 def handle_onboarding_and_settings_callbacks(call):
     sync_username(call.from_user)
@@ -647,6 +718,14 @@ def handle_onboarding_and_settings_callbacks(call):
             bot.answer_callback_query(call.id)
         except Exception:
             pass
+
+    if data == 'help_menu':
+        open_help_menu(chat_id, call.from_user, call_message=call.message)
+        return
+
+    if data.startswith('help_topic_'):
+        open_help_topic(chat_id, data.replace('help_topic_', ''), call_message=call.message)
+        return
 
     if data == 'cancel_action':
         clear_user_state(user_id)
@@ -813,6 +892,22 @@ def handle_onboarding_and_settings_callbacks(call):
             ),
             parse_mode='HTML',
         )
+        # Короткие подсказки для первого запуска
+        try:
+            tips_kb = InlineKeyboardMarkup()
+            tips_kb.add(InlineKeyboardButton('❓ Как пользоваться ботом', callback_data='help_menu'))
+            bot.send_message(
+                user_id,
+                '💡 <b>С чего начать:</b>\n'
+                '<blockquote>• 📅 <b>Сегодня</b> — текущая пара и ближайшее ДЗ\n'
+                '• 📚 <b>Домашка</b> — задания и отметка «✅ Сделал»\n'
+                '• 📊 <b>Учёба</b> — посещаемость и архив ДЗ</blockquote>\n'
+                '<i>Подробные подсказки — по кнопке ниже.</i>',
+                reply_markup=tips_kb,
+                parse_mode='HTML',
+            )
+        except Exception:
+            pass
         return
 
     if data in ('settings_toggle_sub', 'settings_toggle_sub_morning', 'settings_toggle_sub_evening'):
@@ -1608,6 +1703,16 @@ scheduler.add_job(process_scheduled_broadcasts, 'interval', minutes=1)
 if __name__ == '__main__':
     if not TOKEN or TOKEN == 'YOUR_BOT_TOKEN_HERE':
         raise RuntimeError('Не задан токен бота! Укажи переменную окружения BOT_TOKEN или впиши токен в TOKEN.')
+    import sys as _sys
+
+    def _thread_excepthook(args):
+        core.log_error_event(f'thread:{getattr(args.thread, "name", "")}', args.exc_value)
+
+    def _sys_excepthook(exc_type, exc_value, exc_tb):
+        core.log_error_event('main', exc_value)
+
+    threading.excepthook = _thread_excepthook
+    _sys.excepthook = _sys_excepthook
     init_db()
     check_academic_year_rollover()
     restore_interrupted_dialogs()
@@ -1695,4 +1800,5 @@ if __name__ == '__main__':
             )
         except Exception as e:
             print(f'Сбой соединения polling, перезапуск через 5 сек: {e}')
+            core.log_error_event('polling', e)
             time.sleep(5)
