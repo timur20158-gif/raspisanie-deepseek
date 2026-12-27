@@ -10,6 +10,7 @@ from telebot.types import (
     BotCommandScopeAllGroupChats,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    WebAppInfo,
 )
 
 import core
@@ -80,6 +81,7 @@ from admin_replacements import (
     process_full_reset_confirm,
     process_manual_date_for_action,
     process_replacement_subject,
+    process_scheduled_broadcasts,
     show_active_changes,
     start_add_replacement,
     start_delete_pair,
@@ -136,12 +138,22 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         sub_status = 'выключена'
     sub_m_btn = '☀️ Утренняя рассылка (07:00): ВКЛ' if sub_m else '☀️ Утренняя рассылка (07:00): ВЫКЛ'
     sub_e_btn = '🌙 Вечерняя рассылка (18:00): ВКЛ' if sub_e else '🌙 Вечерняя рассылка (18:00): ВЫКЛ'
-    notify_status = 'включены' if notify_updates else 'выключены'
+    _n_master, n_repl, n_hw, n_sess = core.get_user_notify_prefs(user_obj.id)
+    if notify_updates:
+        notify_status = (
+            f"пары {'вкл' if n_repl else 'выкл'} • ДЗ {'вкл' if n_hw else 'выкл'} • "
+            f"сессия {'вкл' if n_sess else 'выкл'}"
+        )
+    else:
+        notify_status = 'выключены'
     notify_btn_text = (
         '🔔 Уведомления (пары и ДЗ): ВКЛ'
         if notify_updates
         else '🔕 Уведомления (пары и ДЗ): ВЫКЛ'
     )
+    n_repl_btn = f"🔄 Замены и отмены: {'ВКЛ' if n_repl else 'ВЫКЛ'}"
+    n_hw_btn = f"📚 Новые ДЗ: {'ВКЛ' if n_hw else 'ВЫКЛ'}"
+    n_sess_btn = f"🎓 Уведомления о сессии: {'ВКЛ' if n_sess else 'ВЫКЛ'}"
 
     managed_line = ''
     if is_st == 1 and not is_admin_user(user_obj) and managed_group:
@@ -164,7 +176,15 @@ def open_settings_menu(chat_id, user_obj, message_id=None):
         InlineKeyboardButton(sub_m_btn, callback_data='settings_toggle_sub_morning'),
         InlineKeyboardButton(sub_e_btn, callback_data='settings_toggle_sub_evening'),
         InlineKeyboardButton(notify_btn_text, callback_data='settings_toggle_notify'),
+        InlineKeyboardButton(n_repl_btn, callback_data='settings_toggle_notify_repl'),
+        InlineKeyboardButton(n_hw_btn, callback_data='settings_toggle_notify_hw'),
+        InlineKeyboardButton(n_sess_btn, callback_data='settings_toggle_notify_session'),
         InlineKeyboardButton('📲 Расписание в календарь (.ics)', callback_data='settings_export_ics'),
+    )
+    _webapp_url = core.get_webapp_url()
+    if _webapp_url and _webapp_url.startswith('https://'):
+        markup.add(InlineKeyboardButton('📱 Открыть Mini App', web_app=WebAppInfo(url=_webapp_url)))
+    markup.add(
         InlineKeyboardButton('🏛 Сменить факультет / группу', callback_data='settings_change_group'),
         InlineKeyboardButton('📩 Сообщить об ошибке', callback_data='settings_report_bug'),
         InlineKeyboardButton('🔄 Обновить главное меню', callback_data='settings_restart'),
@@ -540,7 +560,10 @@ def handle_onboarding_and_settings_callbacks(call):
     msg_id = call.message.message_id
     data = call.data
 
-    if data not in ('settings_toggle_notify', 'settings_toggle_sub', 'settings_toggle_sub_morning', 'settings_toggle_sub_evening'):
+    if data not in (
+        'settings_toggle_notify', 'settings_toggle_sub', 'settings_toggle_sub_morning', 'settings_toggle_sub_evening',
+        'settings_toggle_notify_repl', 'settings_toggle_notify_hw', 'settings_toggle_notify_session',
+    ):
         try:
             bot.answer_callback_query(call.id)
         except Exception:
@@ -775,6 +798,39 @@ def handle_onboarding_and_settings_callbacks(call):
         open_settings_menu(chat_id, call.from_user, msg_id)
         return
 
+    if data in ('settings_toggle_notify_repl', 'settings_toggle_notify_hw', 'settings_toggle_notify_session'):
+        user = get_user_data(user_id)
+        if not user:
+            try:
+                bot.answer_callback_query(call.id)
+            except Exception:
+                pass
+            return
+        col_map = {
+            'settings_toggle_notify_repl': ('notify_repl', '🔄 Замены и отмены'),
+            'settings_toggle_notify_hw': ('notify_hw', '📚 Новые ДЗ'),
+            'settings_toggle_notify_session': ('notify_session', '🎓 Уведомления о сессии'),
+        }
+        col_name, label_txt = col_map[data]
+        with db_connection() as conn:
+            row = conn.execute(
+                f'SELECT COALESCE({col_name}, 1) FROM users WHERE user_id = ?', (user_id,)
+            ).fetchone()
+            cur_val = int(row[0]) if row and row[0] is not None else 1
+            new_val = 0 if cur_val == 1 else 1
+            conn.execute(
+                f'UPDATE users SET {col_name} = ? WHERE user_id = ?', (new_val, user_id)
+            )
+        try:
+            alert = f"{label_txt}: {'ВКЛ' if new_val else 'ВЫКЛ'}"
+            if new_val and user[5] != 1:
+                alert += ' (общий тумблер уведомлений выключен)'
+            bot.answer_callback_query(call.id, alert)
+        except Exception:
+            pass
+        open_settings_menu(chat_id, call.from_user, msg_id)
+        return
+
     if data == 'settings_export_ics':
         user = get_user_data(user_id)
         if not user or not is_group_valid(user[7], user[0], user[1]):
@@ -868,10 +924,11 @@ def _can_manage_group_chat(chat_id, user_obj, bound_info=None):
 @bot.message_handler(commands=['bind'], chat_types=['group', 'supergroup'])
 def cmd_group_bind(message):
     sync_username(message.from_user)
-    if not _can_manage_group_chat(message.chat.id, message.from_user):
+    binding = get_group_chat_binding(message.chat.id)
+    if not _can_manage_group_chat(message.chat.id, message.from_user, bound_info=binding):
         bot.reply_to(
             message,
-            '⛔ Привязывать беседу к группе может только администратор этого чата, староста или админ бота.',
+            '⛔ Привязывать беседу к группе может только администратор этого чата, староста этой группы или админ бота.',
         )
         return
     user = get_user_data(message.from_user.id)
@@ -905,16 +962,59 @@ def cmd_group_bind(message):
         f'🎓 <b>Курс:</b> {course}\n'
         f'📚 <b>Группа:</b> {esc(group_name)}</blockquote>\n\n'
         f'Теперь здесь работают команды:\n'
-        f'• <code>/next</code> (или <code>/следующая</code>) — текущая / ближайшая пара\n'
+        f'• <code>/next</code> / <code>/pair</code> — текущая / ближайшая пара\n'
         f'• <code>/today</code> (или <code>/сегодня</code>) — пары на сегодня\n'
         f'• <code>/tomorrow</code> (или <code>/завтра</code>) — пары на завтра\n'
         f'• <code>/week</code> (или <code>/неделя</code>) — расписание на неделю\n'
         f'• <code>/hw_today</code> (<code>/дз_сегодня</code>) — ДЗ на сегодня\n'
         f'• <code>/hw_tomorrow</code> (<code>/дз_завтра</code>) — ДЗ на завтра\n'
         f'• <code>/hw</code> (<code>/дз</code>) — все актуальные ДЗ\n'
+        f'• <code>/deadlines</code> (<code>/дедлайны</code>) — ближайшие дедлайны\n'
+        f'• <code>/attendance</code> (<code>/посещаемость</code>) — сводка посещаемости группы\n'
         f'• <code>/session</code> (или <code>/сессия</code>) — расписание сессии\n'
+        f'• <code>/mute</code> / <code>/unmute</code> — отключить / включить авто-уведомления\n'
         f'• <code>/unbind</code> — отвязать беседу\n\n'
         f'⚡ <i>Замены, отмены пар и новые ДЗ от старосты будут автоматически прилетать в этот чат!</i>',
+        parse_mode='HTML',
+    )
+
+
+@bot.message_handler(content_types=['new_chat_members'], chat_types=['group', 'supergroup'])
+def handle_bot_added_to_group(message):
+    members = message.new_chat_members or []
+    if not members:
+        return
+    bot_uname = ''
+    bot_uid = None
+    try:
+        bot_uname = (core.get_bot_username() or '').lower()
+    except Exception:
+        pass
+    try:
+        me = bot.get_me()
+        bot_uid = getattr(me, 'id', None)
+    except Exception:
+        pass
+    added_bot = False
+    for member in members:
+        if not getattr(member, 'is_bot', False):
+            continue
+        m_uname = (getattr(member, 'username', '') or '').lower()
+        m_id = getattr(member, 'id', None)
+        if (bot_uname and m_uname == bot_uname) or (bot_uid and m_id == bot_uid):
+            added_bot = True
+            break
+    if not added_bot:
+        return
+    bot.send_message(
+        message.chat.id,
+        '🐾 <b>Привет! Я — Яша!</b> Слежу за расписанием, заменами, домашкой и сессией.\n\n'
+        'Чтобы подключить беседу к учебной группе:\n'
+        '1️⃣ Староста или администратор чата должен выбрать свою группу в личке с ботом (<code>/start</code>).\n'
+        '2️⃣ Затем написать здесь <code>/bind</code>.\n\n'
+        'После привязки заработают <code>/today</code>, <code>/tomorrow</code>, <code>/week</code>, '
+        '<code>/deadlines</code>, <code>/attendance</code>, <code>/session</code> и другие команды '
+        '(<code>/help</code>).',
         parse_mode='HTML',
     )
 
@@ -950,14 +1050,17 @@ def _extract_group_cmd(text):
 @bot.message_handler(
     chat_types=['group', 'supergroup'],
     func=lambda m: _extract_group_cmd(m.text) in (
-        '/next', '/следующая',
+        '/next', '/следующая', '/pair', '/пара',
         '/today', '/сегодня',
         '/tomorrow', '/завтра',
         '/week', '/неделя',
         '/hw', '/дз',
         '/hw_today', '/дз_сегодня',
         '/hw_tomorrow', '/дз_завтра',
+        '/deadlines', '/дедлайны',
+        '/attendance', '/посещаемость',
         '/session', '/сессия',
+        '/mute', '/мьют', '/unmute', '/размьют',
         '/help', '/помощь',
     ),
 )
@@ -967,12 +1070,15 @@ def handle_group_chat_commands(message):
         bot.reply_to(
             message,
             '🐾 <b>Команды Яши в беседе:</b>\n'
-            '• <code>/next</code> (<code>/следующая</code>) — ближайшая пара\n'
+            '• <code>/next</code> / <code>/pair</code> — ближайшая пара\n'
             '• <code>/today</code> (<code>/сегодня</code>) — пары на сегодня\n'
             '• <code>/tomorrow</code> (<code>/завтра</code>) — пары на завтра\n'
             '• <code>/week</code> (<code>/неделя</code>) — расписание на неделю\n'
             '• <code>/hw_today</code> / <code>/hw_tomorrow</code> / <code>/hw</code> — домашка\n'
-            '• <code>/session</code> (<code>/сессия</code>) — экзамены и зачёты\n'
+            '• <code>/deadlines</code> (<code>/дедлайны</code>) — ближайшие дедлайны\n'
+            '• <code>/attendance</code> (<code>/посещаемость</code>) — посещаемость группы\n'
+            '• <code>/session</code> (<code>/сессия</code>) — экзамены, зачёты и консультации\n'
+            '• <code>/mute</code> (<code>/unmute</code>) — отключить / включить авто-уведомления\n'
             '• <code>/bind</code> / <code>/unbind</code> — привязка беседы к группе',
             parse_mode='HTML',
         )
@@ -988,9 +1094,40 @@ def handle_group_chat_commands(message):
         return
 
     fac_code, course, group_name = binding
+    if cmd in ('/mute', '/мьют', '/unmute', '/размьют'):
+        if not _can_manage_group_chat(message.chat.id, message.from_user, bound_info=binding):
+            bot.reply_to(
+                message,
+                '⛔ Управлять уведомлениями беседы может только администратор чата, староста этой группы или админ бота.',
+            )
+            return
+        want_mute = cmd in ('/mute', '/мьют')
+        core.set_group_chat_muted(message.chat.id, want_mute)
+        if want_mute:
+            bot.reply_to(
+                message,
+                '🔕 <b>Авто-уведомления в этой беседе отключены.</b>\n'
+                '<i>Замены, новые ДЗ и другие оповещения больше не будут сюда приходить. '
+                'Включить обратно: <code>/unmute</code>.</i>',
+                parse_mode='HTML',
+            )
+        else:
+            bot.reply_to(
+                message,
+                '🔔 <b>Авто-уведомления в беседе снова включены!</b>',
+                parse_mode='HTML',
+            )
+        return
+
     log_stat_event('group_cmd')
-    if cmd in ('/next', '/следующая'):
+    if cmd in ('/next', '/следующая', '/pair', '/пара'):
         _send_next_pair_view(message.chat.id, course, group_name, fac_code, viewer_user_id=None)
+    elif cmd in ('/deadlines', '/дедлайны'):
+        d_txt = study_tools.build_group_deadlines_text(course, group_name, fac_code)
+        send_long_html_message(message.chat.id, d_txt, parse_mode='HTML')
+    elif cmd in ('/attendance', '/посещаемость'):
+        a_txt = study_tools.build_group_attendance_summary(course, group_name, fac_code)
+        send_long_html_message(message.chat.id, a_txt, parse_mode='HTML')
     elif cmd in ('/today', '/сегодня'):
         text = get_schedule_text(now_local(), course, group_name, faculty_code=fac_code)
         send_long_html_message(message.chat.id, text, reply_markup=get_pagination_keyboard(0, group_name, faculty_code=fac_code), parse_mode='HTML')
@@ -1135,7 +1272,7 @@ def _run_scheduled_mailing(day_offset, greeting_line, day_label_genitive, sub_co
     with db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            f"SELECT user_id, course, group_name, faculty FROM users "
+            f"SELECT user_id, course, group_name, faculty, COALESCE(notify_session, 1) FROM users "
             f"WHERE {col} = 1 AND COALESCE(is_blocked, 0) = 0 AND group_name IS NOT NULL AND group_name != '' AND course > 0"
         )
         users = cursor.fetchall()
@@ -1174,10 +1311,14 @@ def _run_scheduled_mailing(day_offset, greeting_line, day_label_genitive, sub_co
     three_days_str = (now_local() + timedelta(days=3)).strftime('%d.%m.%Y')
     week_num_target, _ = get_current_week_and_day(target_dt)
     group_cache = {}
-    for u_id, course, group_name, fac_code in users:
-        cache_key = (fac_code, course, group_name)
+    for u_id, course, group_name, fac_code, n_sess in users:
+        n_sess = bool(int(n_sess if n_sess is not None else 1))
+        cache_key = (fac_code, course, group_name, n_sess)
         if cache_key not in group_cache:
             if is_session_mode_enabled(fac_code, group_name):
+                if not n_sess:
+                    group_cache[cache_key] = ('skip', None, None, [], [])
+                    continue
                 sess_txt = _get_session_reminder_for_group(fac_code, group_name, is_vk=False)
                 if not sess_txt and day_offset == 1:
                     sess_txt = _get_session_reminder_for_group(
@@ -1188,7 +1329,9 @@ def _run_scheduled_mailing(day_offset, greeting_line, day_label_genitive, sub_co
                 hw_rows_for_grp = get_homeworks_for_date(group_name, target_str, faculty_code=fac_code)
                 if week_num_target <= 0 or week_num_target > 52:
                     t_slots, _ = get_day_lessons_for_date(target_dt, course, group_name, faculty_code=fac_code)
-                    extra_sess_off = _get_session_reminder_for_group(fac_code, group_name, is_vk=False)
+                    extra_sess_off = (
+                        _get_session_reminder_for_group(fac_code, group_name, is_vk=False) if n_sess else None
+                    )
                     if not t_slots and not hw_rows_for_grp and not extra_sess_off:
                         group_cache[cache_key] = ('skip', None, None, [], [])
                         continue
@@ -1201,15 +1344,16 @@ def _run_scheduled_mailing(day_offset, greeting_line, day_label_genitive, sub_co
                     f'{greeting_line}\n\n'
                     + get_schedule_text(target_dt, course, group_name, faculty_code=fac_code)
                 )
-                extra_sess = _get_session_reminder_for_group(fac_code, group_name, is_vk=False)
-                if extra_sess:
-                    text += '\n\n' + extra_sess
-                elif day_offset == 1:
-                    soon_sess = _get_session_reminder_for_group(
-                        fac_code, group_name, is_vk=False, check_date_str=three_days_str, label_override='ЧЕРЕЗ 3 ДНЯ'
-                    )
-                    if soon_sess:
-                        text += '\n\n' + soon_sess
+                if n_sess:
+                    extra_sess = _get_session_reminder_for_group(fac_code, group_name, is_vk=False)
+                    if extra_sess:
+                        text += '\n\n' + extra_sess
+                    elif day_offset == 1:
+                        soon_sess = _get_session_reminder_for_group(
+                            fac_code, group_name, is_vk=False, check_date_str=three_days_str, label_override='ЧЕРЕЗ 3 ДНЯ'
+                        )
+                        if soon_sess:
+                            text += '\n\n' + soon_sess
                 kb = get_pagination_keyboard(day_offset, group_name, faculty_code=fac_code)
                 attachments = []
                 for hw_id_att, hw_subj, hw_text, hw_photo, hw_doc_id, hw_doc_name in hw_rows_for_grp:
@@ -1341,6 +1485,7 @@ scheduler.add_job(send_db_backup, 'cron', hour=3, minute=0)
 scheduler.add_job(cleanup_stale_states, 'interval', minutes=30)
 scheduler.add_job(cleanup_old_db_records, 'cron', day_of_week='sun', hour=4, minute=0)
 scheduler.add_job(check_academic_year_rollover, 'cron', hour=0, minute=5)
+scheduler.add_job(process_scheduled_broadcasts, 'interval', minutes=1)
 
 
 if __name__ == '__main__':
@@ -1371,13 +1516,18 @@ if __name__ == '__main__':
         bot.set_my_commands(
             [
                 BotCommand('next', 'Текущая или ближайшая пара'),
+                BotCommand('pair', 'Ближайшая пара (синоним /next)'),
                 BotCommand('today', 'Расписание на сегодня'),
                 BotCommand('tomorrow', 'Расписание на завтра'),
                 BotCommand('week', 'Расписание на неделю'),
                 BotCommand('hw_today', 'ДЗ на сегодня'),
                 BotCommand('hw_tomorrow', 'ДЗ на завтра'),
                 BotCommand('hw', 'Все актуальные ДЗ'),
+                BotCommand('deadlines', 'Ближайшие дедлайны группы'),
+                BotCommand('attendance', 'Посещаемость группы'),
                 BotCommand('session', 'Расписание сессии'),
+                BotCommand('mute', 'Отключить авто-уведомления в беседе'),
+                BotCommand('unmute', 'Включить авто-уведомления в беседе'),
                 BotCommand('help', 'Список команд бота'),
                 BotCommand('bind', 'Привязать беседу к группе'),
                 BotCommand('unbind', 'Отвязать беседу от группы'),
@@ -1409,6 +1559,14 @@ if __name__ == '__main__':
         threading.Thread(target=_vk_thread_runner, name='VKBotThread', daemon=True).start()
     else:
         print('VK-бот не запущен: не заданы переменные окружения VK_TOKEN и VK_GROUP_ID.')
+
+    # Запуск встроенного сервера Telegram Mini App (если настроен WEBAPP_URL или WEBAPP_PORT)
+    if (os.getenv('WEBAPP_URL') or '').strip() or (os.getenv('WEBAPP_PORT') or '').strip():
+        try:
+            import webapp_server
+            webapp_server.start_webapp_server_in_thread()
+        except Exception as webapp_err:
+            print(f'Не удалось запустить сервер Mini App: {webapp_err}')
 
     print('Бот СИ УУНиТ успешно запущен и работает!')
     while True:

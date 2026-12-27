@@ -4,11 +4,13 @@
 расписание с домашками: schedules/schedule_weeks, replacements, cancelled_lessons,
 homeworks, hw_done, session_exams и таблице attendance_marks.
 """
+import csv
 import hashlib
+import io
 import math
 import re
 from datetime import datetime, timedelta
-from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 import core
 from core import (
@@ -16,9 +18,11 @@ from core import (
     LOCAL_TZ,
     bot,
     build_faculty_keyboard,
+    build_ics_calendar,
     build_progress_bar,
     db_connection,
     esc,
+    find_course_by_group,
     get_faculty_short,
     get_pair_num,
     get_user_data,
@@ -483,6 +487,9 @@ def build_study_hub(user_obj):
         InlineKeyboardButton('⏳ Калькулятор дедлайнов', callback_data='study_deadlines'),
         InlineKeyboardButton('🗄 Архив ДЗ', callback_data='hw_view_archive'),
     )
+    webapp_url = core.get_webapp_url()
+    if webapp_url and webapp_url.startswith('https://'):
+        markup.add(InlineKeyboardButton('📱 Открыть Mini App (визуальная неделя)', web_app=WebAppInfo(url=webapp_url)))
     markup.add(InlineKeyboardButton('🔄 Обновить', callback_data='study_home'))
     return text, markup
 
@@ -592,7 +599,10 @@ def build_attendance_overview(user_obj, page=0):
         InlineKeyboardButton('🎯 Изменить цель', callback_data='study_att_goal'),
         InlineKeyboardButton('🔄 Обновить', callback_data=f'study_att_p{page}'),
     )
-    markup.row(InlineKeyboardButton('🔙 В учебный центр', callback_data='study_home'))
+    markup.row(
+        InlineKeyboardButton('📥 Экспорт посещаемости в CSV', callback_data='study_att_export'),
+        InlineKeyboardButton('🔙 В учебный центр', callback_data='study_home'),
+    )
     return text, markup
 
 
@@ -873,14 +883,9 @@ def _deadline_when_label(days_left):
     return f'через {days_left} {_days_word(days_left)}'
 
 
-def build_deadlines_view(user_obj):
-    user = get_user_data(user_obj.id)
-    if not user or not is_group_valid(user[7], user[0], user[1]):
-        return None, None
-    group_name, fac_code = user[1], user[7]
+def _build_deadlines_data(group_name, fac_code, viewer_user_id=None):
     today_dt = now_local()
     today = today_dt.date()
-
     with db_connection() as conn:
         c = conn.cursor()
         c.execute(
@@ -889,10 +894,12 @@ def build_deadlines_view(user_obj):
             (fac_code, group_name),
         )
         hw_rows = c.fetchall()
-        done_ids = {
-            int(r[0])
-            for r in c.execute('SELECT hw_id FROM hw_done WHERE user_id = ?', (int(user_obj.id),)).fetchall()
-        }
+        done_ids = set()
+        if viewer_user_id:
+            done_ids = {
+                int(r[0])
+                for r in c.execute('SELECT hw_id FROM hw_done WHERE user_id = ?', (int(viewer_user_id),)).fetchall()
+            }
         c.execute(
             'SELECT id, exam_date, exam_time, subject_name, exam_type, teacher, room '
             'FROM session_exams WHERE (faculty = ? OR faculty = "") AND group_name = ?',
@@ -903,7 +910,7 @@ def build_deadlines_view(user_obj):
     upcoming_hw = []
     overdue_hw = []
     for row in hw_rows:
-        hw_id, hw_date, hw_subj, hw_text, hw_photo, hw_doc, hw_doc_name, q1, q2 = row
+        hw_id, hw_date, hw_subj, hw_text, hw_photo, hw_doc, _hw_doc_name, q1, q2 = row
         try:
             d_obj = datetime.strptime(str(hw_date), '%d.%m.%Y').date()
         except ValueError:
@@ -947,6 +954,20 @@ def build_deadlines_view(user_obj):
             'days': (d_obj - today).days,
         })
     upcoming_exams.sort(key=lambda e: (e['date'], e['time'] or '99:99', e['id']))
+    return {
+        'today_dt': today_dt,
+        'today': today,
+        'upcoming_hw': upcoming_hw,
+        'overdue_hw': overdue_hw,
+        'upcoming_exams': upcoming_exams,
+    }
+
+
+def _format_deadlines_text(group_name, fac_code, data, for_group=False):
+    today_dt = data['today_dt']
+    upcoming_hw = data['upcoming_hw']
+    overdue_hw = data['overdue_hw']
+    upcoming_exams = data['upcoming_exams']
 
     hw_week = sum(1 for e in upcoming_hw if 0 <= e['days'] <= 7 and not e['done'])
     ex_week = sum(1 for e in upcoming_exams if 0 <= e['days'] <= 7)
@@ -1009,10 +1030,12 @@ def build_deadlines_view(user_obj):
     text += f'\n🎓 <b>СЕССИЯ</b> <i>(впереди: {len(upcoming_exams)})</i>\n'
     if upcoming_exams:
         for e in upcoming_exams[:6]:
+            tp_low = str(e['type']).lower()
+            ex_icon = '💬' if ('консульт' in tp_low or 'конс.' in tp_low) else ('📝' if 'зач' in tp_low else '🎯')
             t_part = f' <code>{esc(e["time"])}</code>' if e['time'] else ''
             room_part = f' • 📍 {esc(e["room"])}' if e['room'] else ''
             text += (
-                f'• {_deadline_when_label(e["days"])} — <b>{esc(short_text(e["subject"], 30))}</b> '
+                f'• {_deadline_when_label(e["days"])} — {ex_icon} <b>{esc(short_text(e["subject"], 30))}</b> '
                 f'<i>({esc(e["type"])})</i>\n'
                 f'   📅 {e["date_str"][:5]}{t_part}{room_part}\n'
             )
@@ -1033,21 +1056,204 @@ def build_deadlines_view(user_obj):
             text += f'<i>…и ещё {len(overdue_hw) - 4}</i>\n'
         text += '<i>Если уже сдал — отметь «✅ Сделал» в карточке ДЗ.</i>\n'
 
-    text += (
-        '\n<i>Нажми «📚 Домашка», чтобы открыть задания, или «🗄 Архив ДЗ», '
-        'чтобы посмотреть прошедшие.</i>'
-    )
+    if for_group:
+        text += (
+            '\n<i>Личные отметки «сделал» и календарь дедлайнов доступны в личке с ботом: '
+            '📊 Учёба → Дедлайны.</i>'
+        )
+    else:
+        text += (
+            '\n<i>Нажми «📚 Домашка», чтобы открыть задания, или «🗄 Архив ДЗ», '
+            'чтобы посмотреть прошедшие.</i>'
+        )
+    return text
 
+
+def build_deadlines_view(user_obj):
+    user = get_user_data(user_obj.id)
+    if not user or not is_group_valid(user[7], user[0], user[1]):
+        return None, None
+    group_name, fac_code = user[1], user[7]
+    data = _build_deadlines_data(group_name, fac_code, viewer_user_id=user_obj.id)
+    text = _format_deadlines_text(group_name, fac_code, data)
     markup = InlineKeyboardMarkup(row_width=2)
     markup.row(
         InlineKeyboardButton('📚 Домашка', callback_data='hw_menu_back'),
         InlineKeyboardButton('🗄 Архив ДЗ', callback_data='hw_view_archive'),
     )
     markup.row(
+        InlineKeyboardButton('📲 Все дедлайны в календарь (.ics)', callback_data='study_deadlines_ics'),
+    )
+    markup.row(
         InlineKeyboardButton('🔄 Обновить', callback_data='study_deadlines'),
         InlineKeyboardButton('🔙 В учебный центр', callback_data='study_home'),
     )
     return text, markup
+
+
+def build_group_deadlines_text(course, group_name, faculty_code=None):
+    eff_fac = faculty_code or infer_faculty_by_group(group_name)
+    data = _build_deadlines_data(group_name, eff_fac, viewer_user_id=None)
+    return _format_deadlines_text(group_name, eff_fac, data, for_group=True)
+
+
+def build_deadlines_ics_bytes(group_name, faculty_code=None, viewer_user_id=None):
+    """Календарь .ics со всеми ближайшими дедлайнами ДЗ и событиями сессии."""
+    eff_fac = faculty_code or infer_faculty_by_group(group_name)
+    data = _build_deadlines_data(group_name, eff_fac, viewer_user_id=viewer_user_id)
+    events = []
+    for e in data['upcoming_hw']:
+        d = e['date']
+        st_dt = datetime(d.year, d.month, d.day, 9, 0, tzinfo=LOCAL_TZ)
+        en_dt = st_dt + timedelta(minutes=30)
+        desc_lines = [f'Дедлайн ДЗ: {e["subject"]}']
+        if e['text']:
+            desc_lines.append(e['text'])
+        if viewer_user_id:
+            desc_lines.append('Статус: ' + ('выполнено' if e['done'] else 'не отмечено'))
+        events.append({
+            'uid': f'hwdeadline-{e["id"]}-{d.strftime("%Y%m%d")}',
+            'start_dt': st_dt,
+            'end_dt': en_dt,
+            'summary': ('✅ ' if e['done'] else '📚 ') + f'ДЗ: {e["subject"]}',
+            'location': '',
+            'description': '\n'.join(desc_lines),
+            'alarm_minutes': 1440,
+        })
+    for e in data['upcoming_exams']:
+        d = e['date']
+        t_str = e['time'] or '09:00'
+        try:
+            hh, mm = int(t_str[:2]), int(t_str[3:])
+        except (ValueError, TypeError):
+            hh, mm = 9, 0
+        st_dt = datetime(d.year, d.month, d.day, hh, mm, tzinfo=LOCAL_TZ)
+        en_dt = st_dt + timedelta(hours=2)
+        desc_lines = [f'{e["type"]}: {e["subject"]}']
+        if e['teacher']:
+            desc_lines.append(f'Преподаватель: {e["teacher"]}')
+        events.append({
+            'uid': f'sessdeadline-{e["id"]}-{d.strftime("%Y%m%d")}',
+            'start_dt': st_dt,
+            'end_dt': en_dt,
+            'summary': f'{e["type"]}: {e["subject"]}',
+            'location': e['room'] or '',
+            'description': '\n'.join(desc_lines),
+            'alarm_minutes': 1440,
+        })
+    if not events:
+        return None
+    return build_ics_calendar(f'Дедлайны — {group_name}', events)
+
+
+def build_attendance_csv_bytes(course, group_name, faculty_code, user_id):
+    dataset = build_attendance_dataset(course, group_name, faculty_code, user_id=user_id)
+    goal = dataset['goal']
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=';')
+    writer.writerow([
+        'Предмет', 'Проведено пар', 'Зачтено (без уваж.)', 'Посещено', 'Пропущено',
+        'Уважительных', 'Посещаемость %', 'Впереди пар', 'Цель %',
+        'Можно пропустить ещё', 'Нужно посетить минимум',
+    ])
+    for subj in dataset['subjects']:
+        stats = subj['stats']
+        future = stats.get('future', 0)
+        adv = _calc_goal_advice(stats, future, goal)
+        can_skip = adv['max_skips'] if adv['kind'] in ('can_skip', 'safe_all') else 0
+        must_attend = adv['must_attend'] if adv['kind'] in ('can_skip', 'safe_all', 'must_attend_all', 'unreachable') else 0
+        if adv['kind'] == 'safe_all':
+            can_skip = future
+            must_attend = 0
+        writer.writerow([
+            subj['name'],
+            stats['held'],
+            stats['counted_total'],
+            stats['attended'],
+            stats['absent'],
+            stats['excused'],
+            stats['pct'] if stats['pct'] is not None else '',
+            future,
+            goal,
+            can_skip,
+            must_attend,
+        ])
+    return ('\ufeff' + out.getvalue()).encode('utf-8')
+
+
+def build_group_attendance_summary(course, group_name, faculty_code=None):
+    eff_fac = faculty_code or infer_faculty_by_group(group_name)
+    dataset = build_attendance_dataset(course, group_name, eff_fac, user_id=None)
+    if not dataset['has_schedule'] or not dataset['subjects']:
+        return (
+            '🎯 <b>ПОСЕЩАЕМОСТЬ ГРУППЫ</b>\n\n'
+            '📭 <i>Расписание группы пока не загружено — статистика появится позже.</i>'
+        )
+    with db_connection() as conn:
+        mark_rows = conn.execute(
+            'SELECT user_id, subject_name, class_date, time_slot, status FROM attendance_marks '
+            'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND user_id > 0',
+            (eff_fac, group_name),
+        ).fetchall()
+    marks_by_subj = {}
+    for uid, s_nm, c_d, t_sl, st in mark_rows:
+        marks_by_subj.setdefault(normalize_search_text(s_nm), []).append((int(uid), str(c_d), str(t_sl), st))
+
+    lines_out = []
+    total_students_with_marks = set()
+    for subj in dataset['subjects']:
+        stats = subj['stats']
+        held = stats['held']
+        if held <= 0:
+            continue
+        held_keys = {(it['date_str'], it['time_slot']) for it in subj['held']}
+        abs_by_student = {}
+        exc_by_student = {}
+        for uid, c_d, t_sl, st in marks_by_subj.get(subj['norm'], []):
+            if (c_d, t_sl) not in held_keys:
+                continue
+            if st == 'absent':
+                abs_by_student[uid] = abs_by_student.get(uid, 0) + 1
+                total_students_with_marks.add(uid)
+            elif st == 'excused':
+                exc_by_student[uid] = exc_by_student.get(uid, 0) + 1
+                total_students_with_marks.add(uid)
+        participants = set(abs_by_student) | set(exc_by_student)
+        if not participants:
+            lines_out.append(
+                f'• ⚪ <b>{esc(short_text(subj["name"], 30))}</b> — нет отметок (по умолчанию 100%)'
+            )
+            continue
+        total_att = 0
+        total_cnt = 0
+        for uid in participants:
+            exc = exc_by_student.get(uid, 0)
+            ab = abs_by_student.get(uid, 0)
+            cnt = max(0, held - exc)
+            total_cnt += cnt
+            total_att += max(0, cnt - ab)
+        pct = int(round(total_att / total_cnt * 100)) if total_cnt > 0 else None
+        pct_lbl = f'{pct}%' if pct is not None else '—'
+        icon = '🟢' if (pct is not None and pct >= 70) else ('🟡' if (pct is not None and pct >= 60) else '🔴')
+        absent_total = sum(abs_by_student.values())
+        lines_out.append(
+            f'• {icon} <b>{esc(short_text(subj["name"], 30))}</b> — {pct_lbl} '
+            f'<i>(пропусков: {absent_total}, отметки у {len(participants)} чел.)</i>'
+        )
+    if not lines_out:
+        lines_out.append('✨ <i>Проведённых пар пока нет.</i>')
+    active_note = (
+        f'👥 <b>Участников с отметками:</b> {len(total_students_with_marks)}\n\n'
+        if total_students_with_marks else
+        '✨ <i>Пока никто не отмечал пропуски — по умолчанию все пары считаются посещёнными.</i>\n\n'
+    )
+    return (
+        '🎯 <b>ПОСЕЩАЕМОСТЬ ГРУППЫ</b>\n'
+        f'<blockquote>📚 {esc(group_name)} • {esc(get_faculty_short(eff_fac))}</blockquote>\n\n'
+        f'{active_note}'
+        + '\n'.join(lines_out)
+        + '\n\n<i>Личную посещаемость и отметки можно вести в личке с ботом: 📊 Учёба → Посещаемость.</i>'
+    )
 
 
 # ==============================================================================
@@ -1183,6 +1389,58 @@ def handle_study_callbacks(call):
         text, markup = build_subject_classes_view(call.from_user, subj_hash, page=page, notice=notice)
         if text:
             update_html_view(call.message, text, markup)
+        return
+
+    if data == 'study_att_export':
+        user = _valid_user_or_alert(call)
+        if not user:
+            return
+        try:
+            csv_bytes = build_attendance_csv_bytes(user[0], user[1], user[7], user_id)
+            bio = io.BytesIO(csv_bytes)
+            bio.name = 'attendance_export.csv'
+            bot.send_document(
+                call.message.chat.id,
+                bio,
+                caption=(
+                    '📊 <b>Посещаемость в CSV</b>\n'
+                    f'<i>Группа: {esc(user[1])} • файл можно открыть в Excel / Google Таблицах.</i>'
+                ),
+                parse_mode='HTML',
+            )
+            _answer_cb(call, '📥 CSV-файл отправлен')
+        except Exception as e_csv:
+            _answer_cb(call, f'⚠️ Не удалось отправить CSV: {e_csv}', show_alert=True)
+        return
+
+    if data == 'study_deadlines_ics':
+        user = _valid_user_or_alert(call)
+        if not user:
+            return
+        try:
+            ics_bytes = build_deadlines_ics_bytes(user[1], user[7], viewer_user_id=user_id)
+        except Exception as e_ics:
+            ics_bytes = None
+            print(f'Ошибка генерации .ics дедлайнов: {e_ics}')
+        if not ics_bytes:
+            _answer_cb(call, 'ℹ️ Ближайших дедлайнов нет — экспортировать нечего', show_alert=True)
+            return
+        try:
+            bio = io.BytesIO(ics_bytes)
+            bio.name = 'deadlines_si_uunit.ics'
+            bot.send_document(
+                call.message.chat.id,
+                bio,
+                caption=(
+                    '📲 <b>Дедлайны в календарь (.ics)</b>\n'
+                    '<i>ДЗ и события сессии с напоминанием за сутки. Открой файл на телефоне, '
+                    'чтобы добавить всё в Google/Apple Календарь.</i>'
+                ),
+                parse_mode='HTML',
+            )
+            _answer_cb(call, '📲 Календарь дедлайнов отправлен')
+        except Exception as e_send:
+            _answer_cb(call, f'⚠️ Не удалось отправить .ics: {e_send}', show_alert=True)
         return
 
     if data == 'study_deadlines':

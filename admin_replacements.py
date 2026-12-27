@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import csv
 import io
 import json
 import os
@@ -55,7 +56,9 @@ from core import (
     is_session_mode_enabled,
     is_group_valid,
     is_user_starosta,
+    log_admin_action,
     normalize_hhmm_time,
+    normalize_search_text,
     now_local,
     reload_schedule_tables,
     resolve_target_user,
@@ -85,10 +88,15 @@ from homework import (
 from schedule_search import get_all_group_subjects, get_day_lessons_for_date
 
 
-def toggle_group_session_mode_and_notify(faculty_code, group_name, new_enabled):
+def toggle_group_session_mode_and_notify(faculty_code, group_name, new_enabled, actor_user=None):
     """Переключает режим сессии для группы и уведомляет только студентов с включёнными пушами (notify_updates=1)."""
     eff_fac = faculty_code or infer_faculty_by_group(group_name)
     set_session_mode_enabled(eff_fac, group_name, new_enabled)
+    if actor_user is not None:
+        log_admin_action(
+            getattr(actor_user, 'id', 0), 'group_session_mode',
+            f'{group_name}: {"ВКЛ" if new_enabled else "ВЫКЛ"}',
+        )
 
     with db_connection() as conn:
         cursor = conn.cursor()
@@ -205,7 +213,7 @@ def get_session_mode_all_stats():
     return enabled, len(groups), groups
 
 
-def set_session_mode_all(new_enabled, notify=True):
+def set_session_mode_all(new_enabled, notify=True, actor_user=None):
     """Включает/выключает режим сессии сразу у всех групп и обновляет меню пользователям."""
     new_val = 1 if new_enabled else 0
     _enabled, _total, groups = get_session_mode_all_stats()
@@ -272,6 +280,11 @@ def set_session_mode_all(new_enabled, notify=True):
             except Exception as e:
                 print(f'Ошибка обновления VK-клавиатуры (режим сессии у всех): {e}')
 
+    if actor_user is not None:
+        log_admin_action(
+            getattr(actor_user, 'id', 0), 'session_mode_all',
+            f'{"ВКЛ" if new_val else "ВЫКЛ"}: групп {len(groups)}, TG {len(tg_users)}, VK {len(vk_users)}',
+        )
     return len(groups), len(tg_users), len(vk_users)
 
 
@@ -321,11 +334,29 @@ def open_special_system_menu(chat_id, user_obj, message_id=None):
     markup.add(
         InlineKeyboardButton('📥 Обновить расписание (.docx/.doc)', callback_data='spec_upload_docx'),
         InlineKeyboardButton('🎓 Загрузить сессию (.docx)', callback_data='spec_upload_session'),
+    )
+    try:
+        last_bk = get_last_import_backup()
+    except Exception:
+        last_bk = None
+    if last_bk:
+        bk_kind = 'расписание' if last_bk[3] == 'schedule' else 'сессию'
+        markup.add(
+            InlineKeyboardButton(
+                f'↩️ Отменить последний импорт ({bk_kind})',
+                callback_data='spec_undo_import_ask',
+            )
+        )
+    markup.add(
         InlineKeyboardButton('💾 Бэкап БД сейчас', callback_data='spec_backup_now'),
         InlineKeyboardButton('🔄 Сбросить учебный год (обнулить всех)', callback_data='spec_reset_year_1'),
         InlineKeyboardButton('🔙 Назад', callback_data='spec_back'),
     )
-    text = '⚙️ <b>СИСТЕМА И БАЗА ДАННЫХ</b>\n\n<i>Выбери действие:</i>'
+    text = (
+        '⚙️ <b>СИСТЕМА И БАЗА ДАННЫХ</b>\n\n'
+        '<i>Выбери действие:</i>\n'
+        '• После каждого импорта сохраняется снимок — последний импорт можно откатить.'
+    )
     if message_id:
         safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
     else:
@@ -508,6 +539,10 @@ def reset_for_new_academic_year(
     with core._USER_STATES_LOCK:
         core._USER_STATES_CACHE.clear()
     invalidate_user_cache()
+    log_admin_action(
+        manual_backup_chat_id or 0, 'year_reset',
+        f'{new_year_label}; force={bool(force)}; сброшено пользователей {len(reset_users_ids)}',
+    )
 
     if notify_users and reset_users_ids:
         notify_users_new_academic_year(
@@ -578,6 +613,246 @@ def process_full_reset_confirm(message, payload):
     )
 
 
+# --- ПРЕДПРОСМОТР, ПРОВЕРКА КОНФЛИКТОВ И ОТКАТ ИМПОРТА ---
+def _format_import_warnings(issues):
+    if not issues:
+        return '✅ <b>Проверка конфликтов:</b> <i>явных проблем не найдено.</i>'
+    lines = ['🔎 <b>Проверка конфликтов:</b>']
+    for iss in issues[:8]:
+        lines.append(esc(iss))
+    if len(issues) > 8:
+        lines.append(f'<i>…и ещё {len(issues) - 8} предупреждений</i>')
+    return '\n'.join(lines)
+
+
+def validate_schedule_records(records, target_fac=''):
+    issues = []
+    group_slot = {}
+    teacher_slot = {}
+    room_slot = {}
+    for r in records:
+        grp = r.get('group') or '—'
+        subj = str(r.get('subject') or '').strip()
+        day = str(r.get('day') or '').strip()
+        time_sl = str(r.get('time') or '').strip()
+        teacher = str(r.get('teacher') or '').strip()
+        room = str(r.get('room') or '').strip()
+        weeks = set(core.parse_weeks(r.get('weeks', '')))
+        if not subj or not time_sl or not day or not weeks:
+            issues.append(f'⚠️ Неполная запись: {grp} • {day or "?"} {time_sl or "?"} • «{subj or "без предмета"}»')
+            continue
+        gkey = (r.get('course'), grp, day, time_sl)
+        for pw, psubj in group_slot.setdefault(gkey, []):
+            if weeks & pw:
+                issues.append(f'⚠️ Наложение у группы {grp}: {day} {time_sl} — «{psubj}» и «{subj}»')
+                break
+        group_slot[gkey].append((weeks, subj))
+        if teacher and 'не указан' not in teacher.lower():
+            tkey = (teacher.lower(), day, time_sl)
+            for pw, pgrp in teacher_slot.setdefault(tkey, []):
+                if (weeks & pw) and pgrp != grp:
+                    issues.append(f'⚠️ Преподаватель {teacher}: {day} {time_sl} — {pgrp} и {grp}')
+                    break
+            teacher_slot[tkey].append((weeks, grp))
+        if room and 'не указан' not in room.lower():
+            rkey = (room.lower(), day, time_sl)
+            for pw, pgrp in room_slot.setdefault(rkey, []):
+                if (weeks & pw) and pgrp != grp:
+                    issues.append(f'⚠️ Аудитория {room}: {day} {time_sl} — {pgrp} и {grp}')
+                    break
+            room_slot[rkey].append((weeks, grp))
+        if len(issues) >= 40:
+            break
+    return list(dict.fromkeys(issues))
+
+
+def validate_session_records(exams):
+    issues = []
+    seen = set()
+    time_slots = {}
+    cons_by = {}
+    parsed = []
+    for ex in exams:
+        group = ex.get('group', '')
+        subj = str(ex.get('subject') or '')
+        tp = str(ex.get('exam_type') or 'Экзамен')
+        date_s = str(ex.get('exam_date') or '')
+        time_s = str(ex.get('exam_time') or '')
+        try:
+            d_obj = datetime.strptime(date_s, '%d.%m.%Y').date()
+        except ValueError:
+            issues.append(f'⚠️ Некорректная дата: {group} • {subj} • {date_s}')
+            continue
+        key = (group, date_s, time_s, normalize_search_text(subj), tp.lower())
+        if key in seen:
+            issues.append(f'⚠️ Дубликат: {group} • {date_s} {time_s} • {subj} ({tp})')
+            continue
+        seen.add(key)
+        if not str(ex.get('teacher') or '').strip():
+            issues.append(f'⚠️ Не указан преподаватель: {group} • {date_s} • {subj}')
+        if time_s:
+            skey = (group, date_s, time_s)
+            for o_subj, o_tp in time_slots.setdefault(skey, []):
+                if normalize_search_text(o_subj) != normalize_search_text(subj) or o_tp.lower() != tp.lower():
+                    issues.append(f'⚠️ Совпадение по времени у {group}: {date_s} {time_s} — «{o_subj}» и «{subj}»')
+                    break
+            time_slots[skey].append((subj, tp))
+        if 'консульт' in tp.lower():
+            cons_by.setdefault((group, normalize_search_text(subj)), []).append((d_obj, time_s, date_s))
+        parsed.append((group, subj, tp, d_obj, time_s, date_s))
+    for group, subj, tp, d_obj, time_s, date_s in parsed:
+        if 'консульт' in tp.lower():
+            continue
+        cons_list = cons_by.get((group, normalize_search_text(subj))) or []
+        for c_date, c_time, c_date_s in cons_list:
+            if c_date > d_obj:
+                issues.append(f'⚠️ Консультация позже экзамена: {group} • {subj} — конс. {c_date_s}, экзамен {date_s}')
+            elif c_date == d_obj and c_time and time_s and c_time >= time_s:
+                issues.append(f'⚠️ Консультация в день экзамена и не раньше него: {group} • {subj} — {c_date_s} {c_time} / {time_s}')
+    return list(dict.fromkeys(issues))
+
+
+def build_schedule_preview_text(payload, target_fac=None, limit=15):
+    records = payload.get('records') or []
+    fac = target_fac or payload.get('faculty_code') or 'ЕМФ'
+    lines = [
+        f'📋 <b>ПРЕДПРОСМОТР РАСПИСАНИЯ ({esc(get_faculty_short(fac))})</b>',
+        f'Всего строк: <b>{len(records)}</b>\n',
+    ]
+    for r in records[:limit]:
+        room = r.get('room') or ''
+        room_part = f' • 📍 {esc(room)}' if room else ''
+        lines.append(
+            f"• [{r.get('course')} курс] {esc(r.get('group', ''))} • {esc(r.get('day', ''))} "
+            f"{esc(str(r.get('time', '')))} — <b>{esc(r.get('subject', ''))}</b> "
+            f"({esc(r.get('type', ''))}){room_part}"
+        )
+    if len(records) > limit:
+        lines.append(f'<i>…и ещё {len(records) - limit} строк</i>')
+    issues = validate_schedule_records(records, fac)
+    lines.append('\n' + _format_import_warnings(issues))
+    return '\n'.join(lines)
+
+
+def build_session_preview_text(payload, target_fac=None, limit=18):
+    exams = payload.get('exams') or []
+    fac = target_fac or payload.get('faculty_code') or 'ЕМФ'
+    lines = [
+        f'📋 <b>ПРЕДПРОСМОТР СЕССИИ ({esc(get_faculty_short(fac))})</b>',
+        f'Всего записей: <b>{len(exams)}</b>\n',
+    ]
+    for ex in exams[:limit]:
+        t_part = f" • {esc(ex.get('exam_time', ''))}" if ex.get('exam_time') else ''
+        lines.append(
+            f"• {esc(ex.get('exam_date', ''))}{t_part} — <b>{esc(short_text(ex.get('subject', ''), 34))}</b> "
+            f"<i>({esc(ex.get('exam_type', ''))})</i> — {esc(short_text(ex.get('group', ''), 28))}"
+        )
+    if len(exams) > limit:
+        lines.append(f'<i>…и ещё {len(exams) - limit} записей</i>')
+    issues = validate_session_records(exams)
+    lines.append('\n' + _format_import_warnings(issues))
+    return '\n'.join(lines)
+
+
+def _create_import_backup(admin_id, kind, faculty, summary, payload_dict):
+    with db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            'INSERT INTO import_backups (created_at, admin_id, kind, faculty, summary, payload_json, undone) '
+            'VALUES (?, ?, ?, ?, ?, ?, 0)',
+            (
+                now_local().strftime('%Y-%m-%d %H:%M:%S'),
+                int(admin_id or 0),
+                kind,
+                faculty or '',
+                summary or '',
+                json.dumps(payload_dict, ensure_ascii=False),
+            ),
+        )
+        return cursor.lastrowid
+
+
+def get_last_import_backup():
+    with db_connection() as conn:
+        return conn.execute(
+            'SELECT id, created_at, admin_id, kind, faculty, summary, payload_json FROM import_backups '
+            'WHERE undone = 0 ORDER BY id DESC LIMIT 1'
+        ).fetchone()
+
+
+def undo_last_import_backup(admin_id=None):
+    with db_connection() as conn:
+        row = conn.execute(
+            'SELECT id, kind, faculty, summary, payload_json FROM import_backups WHERE undone = 0 ORDER BY id DESC LIMIT 1'
+        ).fetchone()
+    if not row:
+        return False, 'Нет импортов для отката.'
+    bid, kind, fac, summary, payload_json = row
+    try:
+        payload = json.loads(payload_json or '{}')
+    except Exception:
+        return False, 'Повреждённые данные резервной копии импорта.'
+    try:
+        if kind == 'schedule':
+            atomic_write_json(SCHEDULE_JSON_PATH, payload.get('previous_schedule', []))
+            prev_meta = payload.get('previous_meta')
+            if prev_meta is not None:
+                atomic_write_json(SEMESTER_META_PATH, prev_meta)
+            else:
+                try:
+                    if os.path.exists(SEMESTER_META_PATH):
+                        os.remove(SEMESTER_META_PATH)
+                except Exception:
+                    pass
+            core.load_semester_meta()
+            with db_connection() as conn:
+                cursor = conn.cursor()
+                reload_schedule_tables(cursor, conn, force=True)
+                # Возвращаем замены/отмены факультета, если они были очищены при импорте
+                if payload.get('previous_replacements') is not None:
+                    cursor.execute('DELETE FROM replacements WHERE faculty = ? OR faculty = ""', (fac,))
+                    for rr in payload['previous_replacements']:
+                        cursor.execute(
+                            'INSERT OR IGNORE INTO replacements (faculty, group_name, target_date, time_slot, subject_info, added_by, created_at) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                            tuple(rr),
+                        )
+                if payload.get('previous_cancelled') is not None:
+                    cursor.execute('DELETE FROM cancelled_lessons WHERE faculty = ? OR faculty = ""', (fac,))
+                    for cc in payload['previous_cancelled']:
+                        cursor.execute(
+                            'INSERT OR IGNORE INTO cancelled_lessons (faculty, group_name, target_date, time_slot, cancelled_by, created_at) '
+                            'VALUES (?, ?, ?, ?, ?, ?)',
+                            tuple(cc),
+                        )
+            invalidate_user_cache()
+        elif kind == 'session':
+            groups = payload.get('groups') or []
+            prev_rows = payload.get('previous_session_rows') or []
+            with db_connection() as conn:
+                cursor = conn.cursor()
+                for grp in groups:
+                    cursor.execute(
+                        'DELETE FROM session_exams WHERE (faculty = ? OR faculty = "") AND group_name = ?',
+                        (fac, grp),
+                    )
+                for rr in prev_rows:
+                    cursor.execute(
+                        'INSERT INTO session_exams (faculty, group_name, exam_date, exam_time, subject_name, exam_type, teacher, room, added_by, created_at) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                        tuple(rr),
+                    )
+        else:
+            return False, f'Неизвестный тип импорта: {kind}'
+        with db_connection() as conn:
+            conn.execute('UPDATE import_backups SET undone = 1 WHERE id = ?', (bid,))
+        log_admin_action(admin_id or 0, 'import_undo', f'{kind} ({summary})')
+        return True, f'{kind}|{summary or ""}'
+    except Exception as e:
+        print(f'Ошибка отката импорта: {e}')
+        return False, f'Ошибка отката: {e}'
+
+
 # --- ОБРАБОТЧИК ИМПОРТА РАСПИСАНИЯ ИЗ .DOCX / .DOC (ДЛЯ АДМИНА) ---
 def apply_parsed_docx_schedule(chat_id, admin_user_id, import_token, year_start_dt, faculty_code=None):
     with _DOCX_APPLY_LOCK:
@@ -595,12 +870,53 @@ def apply_parsed_docx_schedule(chat_id, admin_user_id, import_token, year_start_
     clear_old_changes = payload.get('clear_old_changes', True)
 
     existing_meta = {}
-    if os.path.exists(SEMESTER_META_PATH):
+    had_semester_meta_file = os.path.exists(SEMESTER_META_PATH)
+    if had_semester_meta_file:
         try:
             with open(SEMESTER_META_PATH, 'r', encoding='utf-8') as f:
                 existing_meta = json.load(f)
         except Exception:
             existing_meta = {}
+    # Снимок текущего состояния для возможного отката импорта
+    prev_schedule_data = []
+    if os.path.exists(SCHEDULE_JSON_PATH):
+        try:
+            with open(SCHEDULE_JSON_PATH, 'r', encoding='utf-8') as f:
+                prev_schedule_data = json.load(f)
+        except Exception:
+            prev_schedule_data = []
+    try:
+        with db_connection() as conn_b:
+            prev_replacements = [
+                list(r) for r in conn_b.execute(
+                    'SELECT faculty, group_name, target_date, time_slot, subject_info, added_by, COALESCE(created_at, "") '
+                    'FROM replacements WHERE faculty = ? OR faculty = ""',
+                    (target_fac,),
+                ).fetchall()
+            ]
+            prev_cancelled = [
+                list(r) for r in conn_b.execute(
+                    'SELECT faculty, group_name, target_date, time_slot, cancelled_by, COALESCE(created_at, "") '
+                    'FROM cancelled_lessons WHERE faculty = ? OR faculty = ""',
+                    (target_fac,),
+                ).fetchall()
+            ]
+    except Exception:
+        prev_replacements = []
+        prev_cancelled = []
+    fac_groups_for_backup = sorted({r['group'] for r in payload.get('records', [])})
+    _create_import_backup(
+        admin_user_id,
+        'schedule',
+        target_fac,
+        f"{len(records)} строк, {len(fac_groups_for_backup)} групп",
+        {
+            'previous_schedule': prev_schedule_data,
+            'previous_meta': existing_meta if had_semester_meta_file else None,
+            'previous_replacements': prev_replacements,
+            'previous_cancelled': prev_cancelled,
+        },
+    )
 
     new_year_label = get_academic_year_label(year_start_dt)
     saved_year_label = existing_meta.get('academic_year') or get_academic_year_label(core.ACADEMIC_YEAR_START_DATE)
@@ -714,6 +1030,10 @@ def apply_parsed_docx_schedule(chat_id, admin_user_id, import_token, year_start_
             print(f'Ошибка уведомления VK о новом учебном годе: {e_vk_ny}')
 
     cur_week, _ = get_current_week_and_day(faculty_code=target_fac)
+    log_admin_action(
+        admin_user_id, 'schedule_import',
+        f"{target_fac}: строк {len(records)}, групп {len(fac_groups)}, старт {year_start_dt.strftime('%d.%m.%Y')}",
+    )
     fac_courses = core.FACULTY_STRUCTURE.get(target_fac, {})
     groups_summary = '\n'.join(
         f'• <b>{crs} курс:</b> {", ".join(esc(g) for g in grps)}'
@@ -753,6 +1073,23 @@ def apply_parsed_session_docx(chat_id, admin_user_id, import_token, faculty_code
     exams = payload['exams']
     fac_groups = sorted({ex['group'] for ex in exams})
     stamp = now_local().strftime('%d.%m.%Y %H:%M')
+    prev_session_rows = []
+    with db_connection() as conn_b:
+        for grp in fac_groups:
+            prev_session_rows.extend([
+                list(r) for r in conn_b.execute(
+                    'SELECT faculty, group_name, exam_date, exam_time, subject_name, exam_type, teacher, room, added_by, created_at '
+                    'FROM session_exams WHERE (faculty = ? OR faculty = "") AND group_name = ?',
+                    (target_fac, grp),
+                ).fetchall()
+            ])
+    _create_import_backup(
+        admin_user_id,
+        'session',
+        target_fac,
+        f'{len(exams)} записей, {len(fac_groups)} групп',
+        {'groups': fac_groups, 'previous_session_rows': prev_session_rows},
+    )
 
     with db_connection() as conn:
         cursor = conn.cursor()
@@ -779,6 +1116,10 @@ def apply_parsed_session_docx(chat_id, admin_user_id, import_token, faculty_code
                 ),
             )
 
+    log_admin_action(
+        admin_user_id, 'session_import',
+        f'{target_fac}: записей {len(exams)}, групп {len(fac_groups)}',
+    )
     bot.send_message(
         chat_id,
         f'🎉 <b>РАСПИСАНИЕ СЕССИИ ЗАГРУЖЕНО!</b>\n\n'
@@ -825,7 +1166,7 @@ def handle_schedule_docx_upload(message):
         tmp_docx_path = converted_path
 
         fac_from_fname = detect_faculty_from_text(fname) or 'ЕМФ'
-        if is_session_docx_file(tmp_docx_path) or 'сесси' in fname.lower():
+        if is_session_docx_file(tmp_docx_path) or 'сесси' in fname.lower() or 'консульт' in fname.lower():
             exams, session_title, detected_fac = parse_session_docx_file(
                 tmp_docx_path, default_faculty=fac_from_fname
             )
@@ -855,6 +1196,13 @@ def handle_schedule_docx_upload(message):
                 'faculty_code': detected_fac,
             })
             t_line = f'📄 <b>Заголовок:</b> <i>{esc(session_title)}</i>\n' if session_title else ''
+            sess_issues = validate_session_records(exams)
+            warn_line = _format_import_warnings(sess_issues)
+            sample_lines = [
+                f"• {esc(ex['exam_date'])} • {esc(ex['exam_type'])} • {esc(short_text(ex['subject'], 28))} "
+                f"— {esc(short_text(ex['group'], 24))}"
+                for ex in exams[:5]
+            ]
             text = (
                 f'🎓 <b>РАСПИСАНИЕ СЕССИИ РАСПОЗНАНО!</b>\n\n'
                 f'{t_line}'
@@ -862,6 +1210,8 @@ def handle_schedule_docx_upload(message):
                 f'📊 <b>Всего записей (экзамены/зачёты/консультации):</b> {len(exams)}\n'
                 f'   <i>{type_line}</i>\n\n'
                 f'👥 <b>Группы:</b>\n' + '\n'.join(prev_lines)
+                + '\n\n📋 <b>Первые записи:</b>\n' + '\n'.join(sample_lines)
+                + f'\n\n{warn_line}'
             )
             markup = InlineKeyboardMarkup(row_width=2)
             fac_btns = [
@@ -878,7 +1228,10 @@ def handle_schedule_docx_upload(message):
                     callback_data=f'docx_sessapply_{import_token}',
                 )
             )
-            markup.add(InlineKeyboardButton('❌ Отмена', callback_data=f'docx_cancel_{import_token}'))
+            markup.add(
+                InlineKeyboardButton('📋 Показать все записи', callback_data=f'docx_preview_{import_token}'),
+                InlineKeyboardButton('❌ Отмена', callback_data=f'docx_cancel_{import_token}'),
+            )
             safe_edit_message_text(text, message.chat.id, wait_msg.message_id, reply_markup=markup, parse_mode='HTML')
             return
 
@@ -958,6 +1311,13 @@ def handle_schedule_docx_upload(message):
     })
 
     title_line = f'📄 <b>Заголовок:</b> <i>{esc(semester_title)}</i>\n' if semester_title else ''
+    sched_issues = validate_schedule_records(records, detected_fac)
+    warn_line = _format_import_warnings(sched_issues)
+    sample_lines = [
+        f"• [{r.get('course')} курс] {esc(short_text(r.get('group', ''), 24))} • {esc(r.get('day', ''))} "
+        f"{esc(str(r.get('time', '')))} — {esc(short_text(r.get('subject', ''), 26))}"
+        for r in records[:5]
+    ]
     text = (
         f'✅ <b>Файл расписания успешно распознан!</b>\n\n'
         f'{title_line}'
@@ -965,6 +1325,8 @@ def handle_schedule_docx_upload(message):
         f'📊 <b>Всего строк расписания:</b> {len(records)}\n\n'
         f'🎓 <b>Распознанные группы и курсы:</b>\n'
         + '\n'.join(preview_lines)
+        + '\n\n📋 <b>Первые строки:</b>\n' + '\n'.join(sample_lines)
+        + f'\n\n{warn_line}'
         + f'\n\n📆 <b>Счётчик учебных недель:</b> от <code>{year_start_str}</code> (сейчас {cur_week_lbl})\n\n'
         + f'Проверь факультет и примени обновление:'
     )
@@ -992,7 +1354,10 @@ def handle_schedule_docx_upload(message):
             callback_data=f'docx_apply_manual_{import_token}',
         )
     )
-    markup.add(InlineKeyboardButton('❌ Отмена', callback_data=f'docx_cancel_{import_token}'))
+    markup.add(
+        InlineKeyboardButton('📋 Показать все строки', callback_data=f'docx_preview_{import_token}'),
+        InlineKeyboardButton('❌ Отмена', callback_data=f'docx_cancel_{import_token}'),
+    )
 
     safe_edit_message_text(
         text,
@@ -1082,6 +1447,10 @@ def cmd_add_starosta(message):
             )
             sub_state = False
     invalidate_user_cache(target_user_id)
+    log_admin_action(
+        message.from_user.id, 'starosta_add',
+        f'{target_display}; группа: {assigned_group or "не выбрана"}',
+    )
 
     grp_disp = esc(assigned_group) if assigned_group else '<i>будет закреплена при выборе группы</i>'
     bot.send_message(
@@ -1146,6 +1515,7 @@ def cmd_remove_starosta(message):
         return
 
     invalidate_user_cache()
+    log_admin_action(message.from_user.id, 'starosta_remove', f'{target_disp}')
     for uid_rem, sub_rem, fac_rem, grp_rem in affected_users:
         try:
             bot.send_message(
@@ -1340,22 +1710,19 @@ def _build_stats_tabs_keyboard(active_tab='overview'):
         ('groups', '🎓 Группы'),
         ('starostas', '🌟 Старосты'),
         ('changes', '🕵️ Правки'),
+        ('audit', '📜 Админ-лог'),
         ('system', '🖥 Система'),
     ]
     markup = InlineKeyboardMarkup(row_width=3)
-    row1 = []
-    row2 = []
-    for i, (key, lbl) in enumerate(tabs):
+    btns = []
+    for key, lbl in tabs:
         btn_lbl = f'• {lbl} •' if key == active_tab else lbl
-        btn = InlineKeyboardButton(btn_lbl, callback_data=f'spec_stats_tab_{key}')
-        if i < 3:
-            row1.append(btn)
-        else:
-            row2.append(btn)
-    markup.row(*row1)
-    markup.row(*row2)
+        btns.append(InlineKeyboardButton(btn_lbl, callback_data=f'spec_stats_tab_{key}'))
+    for i in range(0, len(btns), 3):
+        markup.row(*btns[i:i + 3])
     if active_tab == 'clicks':
         markup.row(InlineKeyboardButton('📊 График TG vs VK (PNG)', callback_data='spec_stats_chart'))
+    markup.row(InlineKeyboardButton('📥 Экспорт данных в CSV', callback_data='spec_csv_menu'))
     markup.row(
         InlineKeyboardButton('🔄 Обновить', callback_data=f'spec_stats_tab_{active_tab}'),
         InlineKeyboardButton('🔙 В меню', callback_data='spec_back'),
@@ -1621,7 +1988,7 @@ def send_stats_panel(chat_id, user_obj, tab='overview', message_id=None):
                 f'🔵 <b>VK рассылка:</b> {vk_send_ok} (очередь: <b>{vk_q}</b>)'
             )
 
-        else:  # changes
+        elif tab == 'changes':
             cursor.execute(
                 'SELECT r.faculty, r.group_name, r.target_date, r.time_slot, r.subject_info, '
                 'r.added_by, COALESCE(r.created_at, ""), COALESCE(u.username, ""), COALESCE(v.full_name, "") '
@@ -1671,6 +2038,41 @@ def send_stats_panel(chat_id, user_obj, tab='overview', message_id=None):
                         when_s = f' ({esc(created_at)})' if created_at else ''
                         text += f'• [{esc(fac_lbl)}] <b>{esc(short_text(grp, 24))}</b> | {esc(t_date[:5])} {esc(p_lbl)} — {who}{when_s}\n'
 
+        elif tab == 'audit':
+            cursor.execute(
+                'SELECT created_at, admin_username, admin_id, action, details FROM admin_log '
+                'ORDER BY id DESC LIMIT 25'
+            )
+            log_rows = cursor.fetchall()
+            action_labels = {
+                'schedule_import': '📥 Импорт расписания',
+                'session_import': '🎓 Импорт сессии',
+                'import_undo': '↩️ Откат импорта',
+                'year_reset': '🔄 Сброс учебного года',
+                'group_session_mode': '🎓 Режим сессии (группа)',
+                'session_mode_all': '🎓 Режим сессии у всех',
+                'broadcast': '📣 Рассылка',
+                'broadcast_scheduled': '🕒 Отложенная рассылка',
+                'broadcast_retry': '🔁 Повтор рассылки',
+                'starosta_add': '🌟 Назначен староста',
+                'starosta_remove': '🌟 Снят староста',
+            }
+            text = f'📜 <b>ЖУРНАЛ ДЕЙСТВИЙ АДМИНИСТРАТОРОВ</b> <i>({stamp})</i>\n\n'
+            if not log_rows:
+                text += '✨ <i>Пока нет записей. Здесь появятся импорты, рассылки, сбросы и включение режима сессии.</i>'
+            else:
+                for l_created, l_uname, l_aid, l_action, l_details in log_rows:
+                    who = f'@{l_uname}' if l_uname else f'ID {l_aid}'
+                    lbl = action_labels.get(l_action, l_action)
+                    when_short = str(l_created or '')[5:16]
+                    text += (
+                        f'• <code>{esc(when_short)}</code> {esc(who)} — <b>{esc(lbl)}</b>\n'
+                        f'   <i>{esc(short_text(l_details or "", 80))}</i>\n'
+                    )
+
+        else:
+            text = '📊 <b>СТАТИСТИКА</b>\n\nВыбери вкладку ниже.'
+
     kb = _build_stats_tabs_keyboard(active_tab=tab)
     if len(text) > 3900:
         text = text[:3880] + '\n…'
@@ -1678,6 +2080,165 @@ def send_stats_panel(chat_id, user_obj, tab='overview', message_id=None):
         safe_edit_message_text(text.strip(), chat_id, message_id, reply_markup=kb, parse_mode='HTML')
     else:
         bot.send_message(chat_id, text.strip(), reply_markup=kb, parse_mode='HTML')
+
+
+def _to_csv_bytes(header, rows):
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=';')
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow(['' if v is None else v for v in row])
+    return ('\ufeff' + out.getvalue()).encode('utf-8')
+
+
+def build_csv_export(kind):
+    """Возвращает (имя_файла, bytes) для выбранного CSV-отчёта."""
+    stamp_fn = now_local().strftime('%Y%m%d_%H%M')
+    if kind == 'users':
+        with db_connection() as conn:
+            tg_rows = conn.execute(
+                'SELECT user_id, COALESCE(username, ""), COALESCE(faculty, ""), COALESCE(course, 0), COALESCE(group_name, ""), '
+                'COALESCE(is_starosta, 0), COALESCE(is_blocked, 0), COALESCE(notify_updates, 0), '
+                'COALESCE(notify_repl, 1), COALESCE(notify_hw, 1), COALESCE(notify_session, 1), '
+                'COALESCE(sub_morning, 0), COALESCE(sub_evening, 0), COALESCE(last_active, 0) '
+                'FROM users ORDER BY faculty, course, group_name, username'
+            ).fetchall()
+            vk_rows = conn.execute(
+                'SELECT vk_user_id, COALESCE(full_name, ""), COALESCE(faculty, ""), COALESCE(course, 0), COALESCE(group_name, ""), '
+                'COALESCE(is_starosta, 0), COALESCE(is_blocked, 0), COALESCE(notify_updates, 0), '
+                'COALESCE(sub_morning, 0), COALESCE(sub_evening, 0), COALESCE(last_active, 0) '
+                'FROM vk_users ORDER BY faculty, course, group_name, full_name'
+            ).fetchall()
+        rows = []
+        for r in tg_rows:
+            uid, uname, fac, crs, grp, st, blk, n_upd, n_rep, n_hw, n_ses, sm, se, last_act = r
+            rows.append([
+                'Telegram', uid, uname, fac, crs, grp, 'староста' if st else 'студент', 'да' if blk else 'нет',
+                n_upd, n_rep, n_hw, n_ses, sm, se,
+                datetime.fromtimestamp(float(last_act or 0), LOCAL_TZ).strftime('%d.%m.%Y %H:%M') if last_act else '',
+            ])
+        for r in vk_rows:
+            vid, fname, fac, crs, grp, st, blk, n_upd, sm, se, last_act = r
+            rows.append([
+                'VK', vid, fname, fac, crs, grp, 'староста' if st else 'студент', 'да' if blk else 'нет',
+                n_upd, 1, 1, 1, sm, se,
+                datetime.fromtimestamp(float(last_act or 0), LOCAL_TZ).strftime('%d.%m.%Y %H:%M') if last_act else '',
+            ])
+        header = [
+            'Платформа', 'ID', 'Имя/логин', 'Факультет', 'Курс', 'Группа', 'Роль', 'Заблокирован',
+            'Уведомления (общие)', 'Замены', 'Новые ДЗ', 'Сессия', 'Утренняя рассылка', 'Вечерняя рассылка',
+            'Последняя активность',
+        ]
+        return f'users_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
+    if kind == 'groups':
+        groups = _collect_all_groups_for_session_mode()
+        with db_connection() as conn:
+            def _cnt(sql):
+                out = {}
+                for fac, grp, cnt in conn.execute(sql).fetchall():
+                    if not grp:
+                        continue
+                    eff = fac or infer_faculty_by_group(grp)
+                    out[(eff, grp)] = out.get((eff, grp), 0) + int(cnt or 0)
+                return out
+            tg_c = _cnt('SELECT faculty, group_name, COUNT(*) FROM users GROUP BY faculty, group_name')
+            vk_c = _cnt('SELECT faculty, group_name, COUNT(*) FROM vk_users GROUP BY faculty, group_name')
+            st_c = _cnt('SELECT faculty, group_name, COUNT(*) FROM users WHERE is_starosta = 1 GROUP BY faculty, group_name')
+            chat_c = _cnt('SELECT faculty, group_name, COUNT(*) FROM group_chats GROUP BY faculty, group_name')
+            hw_c = _cnt('SELECT faculty, group_name, COUNT(*) FROM homeworks GROUP BY faculty, group_name')
+            sess_c = _cnt('SELECT faculty, group_name, COUNT(*) FROM session_exams GROUP BY faculty, group_name')
+        rows = []
+        for fac, grp in groups:
+            crs, _ = core.find_course_and_faculty_by_group(grp)
+            rows.append([
+                get_faculty_short(fac), fac, crs or '', grp,
+                tg_c.get((fac, grp), 0), vk_c.get((fac, grp), 0), st_c.get((fac, grp), 0),
+                chat_c.get((fac, grp), 0), hw_c.get((fac, grp), 0), sess_c.get((fac, grp), 0),
+                'ВКЛ' if core.is_session_mode_enabled(fac, grp) else 'ВЫКЛ',
+                'ВКЛ' if is_extra_hw_lists_enabled(fac, grp) else 'ВЫКЛ',
+            ])
+        header = [
+            'Факультет', 'Код', 'Курс', 'Группа', 'Студентов TG', 'Студентов VK', 'Старост TG',
+            'Бесед', 'ДЗ', 'Записей сессии', 'Режим сессии', 'Доп. списки',
+        ]
+        return f'groups_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
+    if kind == 'starostas':
+        rows = []
+        for st in _get_broadcast_starostas():
+            rows.append([
+                'VK' if st['platform'] == 'vk' else 'Telegram', st['id'], st['faculty'], st['course'],
+                st['group'], st['label'].replace('👑 ', ''),
+            ])
+        header = ['Платформа', 'ID', 'Факультет', 'Курс', 'Группа', 'Подпись']
+        return f'starostas_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
+    if kind == 'clicks':
+        with db_connection() as conn:
+            rows = conn.execute(
+                'SELECT date_str, action, count FROM daily_stats ORDER BY date_str DESC, action ASC'
+            ).fetchall()
+        header = ['Дата', 'Действие', 'Количество']
+        return f'clicks_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
+    if kind == 'audit':
+        with db_connection() as conn:
+            rows = conn.execute(
+                'SELECT created_at, admin_id, admin_username, action, details FROM admin_log ORDER BY id DESC LIMIT 5000'
+            ).fetchall()
+        header = ['Дата и время', 'ID админа', 'Логин', 'Действие', 'Подробности']
+        return f'admin_log_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
+    if kind == 'broadcasts':
+        with db_connection() as conn:
+            jobs = conn.execute(
+                'SELECT id, created_at, target_label, status, raw_text FROM broadcast_jobs ORDER BY id DESC LIMIT 500'
+            ).fetchall()
+        rows = []
+        for jid, created, target_lbl, status, raw_text in jobs:
+            rep = core.get_broadcast_report(jid)
+            counts = (rep or {}).get('counts', {})
+            def _sum(plat, st_key):
+                return int(counts.get(plat, {}).get(st_key, 0) or 0)
+            rows.append([
+                jid, created, target_lbl, status,
+                _sum('tg', 'ok'), _sum('tg', 'pending'), _sum('tg', 'error'), _sum('tg', 'blocked'),
+                _sum('vk', 'ok'), _sum('vk', 'pending'), _sum('vk', 'error'), _sum('vk', 'blocked'),
+                short_text(str(raw_text or '').replace('\n', ' '), 120),
+            ])
+        header = [
+            'ID рассылки', 'Создана', 'Аудитория', 'Статус',
+            'TG доставлено', 'TG в очереди', 'TG ошибок', 'TG блок',
+            'VK доставлено', 'VK в очереди', 'VK ошибок', 'VK блок', 'Текст',
+        ]
+        return f'broadcasts_{stamp_fn}.csv', _to_csv_bytes(header, rows)
+
+    return None, None
+
+
+def open_csv_export_menu(chat_id, msg_id):
+    kb = InlineKeyboardMarkup(row_width=2)
+    options = [
+        ('users', '👥 Пользователи'),
+        ('groups', '🎓 Группы'),
+        ('starostas', '🌟 Старосты'),
+        ('clicks', '📈 Клики'),
+        ('audit', '📜 Админ-лог'),
+        ('broadcasts', '📣 Рассылки'),
+    ]
+    for key, lbl in options:
+        kb.add(InlineKeyboardButton(lbl, callback_data=f'spec_csv_{key}'))
+    kb.add(InlineKeyboardButton('🔙 К статистике', callback_data='spec_stats'))
+    safe_edit_message_text(
+        '📥 <b>ЭКСПОРТ ДАННЫХ В CSV</b>\n\n'
+        'Файлы открываются в Excel и Google Таблицах (разделитель <code>;</code>, кодировка UTF-8 с BOM).\n'
+        'Выбери, что выгрузить:',
+        chat_id,
+        msg_id,
+        reply_markup=kb,
+        parse_mode='HTML',
+    )
 
 
 @bot.message_handler(commands=['stats'], chat_types=['private'])
@@ -1700,6 +2261,10 @@ def open_broadcast_menu(chat_id, user_obj, message_id=None):
     markup = InlineKeyboardMarkup(row_width=2)
     markup.add(InlineKeyboardButton('📢 Всем пользователям бота', callback_data='bc_target_all'))
     markup.add(InlineKeyboardButton('👑 Старостам всех групп', callback_data='bc_target_starostas'))
+    markup.row(
+        InlineKeyboardButton('🏛 Старостам по факультету', callback_data='bc_star_fac_pick'),
+        InlineKeyboardButton('🎓 Старостам по курсу', callback_data='bc_star_crs_pick'),
+    )
     markup.add(InlineKeyboardButton('🎯 Конкретному старосте', callback_data='bc_starosta_pick_0'))
     markup.add(InlineKeyboardButton('🎯 Конкретной группе', callback_data='bc_group_pick_fac'))
     fac_btns = [
@@ -1722,8 +2287,12 @@ def open_broadcast_menu(chat_id, user_obj, message_id=None):
         'Выбери, кому отправить сообщение от деканата / администрации:\n'
         '• 📢 <b>Всем пользователям</b> — все студенты и старосты (TG + VK + беседы групп)\n'
         '• 👑 <b>Старостам всех групп</b> — только старостам\n'
+        '• 🏛 <b>Старостам по факультету / курсу</b> — выборочно среди старост\n'
         '• 🎯 <b>Конкретному старосте</b> — выбрать одного старосту из списка\n'
-        '• 🎯 <b>Конкретной группе / факультету / курсу</b> — точечная рассылка'
+        '• 🎯 <b>Конкретной группе / факультету / курсу</b> — точечная рассылка\n\n'
+        '📎 Поддерживаются текст, фото и документ с подписью.\n'
+        '🕒 На следующем шаге рассылку можно <b>отложить</b> на 30 минут / 1 час / 3 часа / 24 часа '
+        'и посмотреть отчёт о доставке.'
     )
     if message_id:
         safe_edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode='HTML')
@@ -1737,8 +2306,8 @@ def cmd_broadcast(message):
     open_broadcast_menu(message.chat.id, message.from_user)
 
 
-def _get_broadcast_starostas():
-    """Список всех старост (Telegram + VK) для выбора получателя рассылки."""
+def _get_broadcast_starostas(faculty=None, course=None):
+    """Список старост (Telegram + VK) для выбора получателя рассылки."""
     items = []
     with db_connection() as conn:
         cursor = conn.cursor()
@@ -1748,14 +2317,20 @@ def _get_broadcast_starostas():
             'AND LOWER(COALESCE(username, "")) != ?',
             (ADMIN_USERNAME.lower(),),
         )
-        for uid, uname, fac, _crs, grp, m_grp in cursor.fetchall():
+        for uid, uname, fac, crs, grp, m_grp in cursor.fetchall():
             target_grp = m_grp or grp or 'группа не выбрана'
             eff_fac = fac or infer_faculty_by_group(target_grp)
+            if faculty and eff_fac != faculty:
+                continue
+            item_crs = int(crs or 0)
+            if course and item_crs != int(course):
+                continue
             name_lbl = f'@{uname}' if uname else f'ID {uid}'
             items.append({
                 'platform': 'tg',
                 'id': uid,
                 'faculty': eff_fac,
+                'course': item_crs,
                 'group': target_grp,
                 'label': f'👑 {name_lbl} • [{get_faculty_short(eff_fac)}] {target_grp}',
                 'sort': (eff_fac, target_grp, 0, name_lbl.lower()),
@@ -1764,14 +2339,20 @@ def _get_broadcast_starostas():
             'SELECT vk_user_id, COALESCE(full_name, ""), faculty, course, group_name, managed_group FROM vk_users '
             'WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0'
         )
-        for vid, fname, fac, _crs, grp, m_grp in cursor.fetchall():
+        for vid, fname, fac, crs, grp, m_grp in cursor.fetchall():
             target_grp = m_grp or grp or 'группа не выбрана'
             eff_fac = fac or infer_faculty_by_group(target_grp)
+            if faculty and eff_fac != faculty:
+                continue
+            item_crs = int(crs or 0)
+            if course and item_crs != int(course):
+                continue
             name_lbl = fname or f'id{vid}'
             items.append({
                 'platform': 'vk',
                 'id': vid,
                 'faculty': eff_fac,
+                'course': item_crs,
                 'group': target_grp,
                 'label': f'👑 {name_lbl} (VK) • [{get_faculty_short(eff_fac)}] {target_grp}',
                 'sort': (eff_fac, target_grp, 1, name_lbl.lower()),
@@ -1818,28 +2399,40 @@ def show_broadcast_starostas_list(chat_id, msg_id, page=0):
     safe_edit_message_text(text, chat_id, msg_id, reply_markup=markup, parse_mode='HTML')
 
 
-def process_broadcast_content(message, payload):
-    target = (payload or {}).get('target', 'all')
-    clear_user_state(message.chat.id)
-    if message.text and message.text.strip().lower() in ['отмена', '/cancel', '/start']:
-        bot.send_message(message.chat.id, '❌ Рассылка отменена.')
-        return
+def _broadcast_target_label(payload):
+    payload = payload or {}
+    target = payload.get('target', 'all')
+    if target == 'all':
+        return 'всем пользователям'
+    if target == 'starostas':
+        return 'всем старостам групп'
+    if target == 'starostas_filter':
+        fac = payload.get('faculty', '')
+        crs = payload.get('course')
+        if fac and crs:
+            return f'старостам {crs} курса факультета {get_faculty_short(fac)}'
+        if fac:
+            return f'старостам факультета {get_faculty_short(fac)}'
+        if crs:
+            return f'старостам {crs} курса'
+        return 'всем старостам групп'
+    if target == 'starosta_one':
+        return f'старосте {payload.get("display") or payload.get("target_id", "")}'
+    if target == 'group':
+        fac_code = payload.get('faculty', '')
+        grp_name = payload.get('group_name', '')
+        return f'группе {grp_name} [{get_faculty_short(fac_code)}]'
+    if str(target).startswith('fac_'):
+        return f'факультету {get_faculty_short(str(target).replace("fac_", ""))}'
+    return f'{target} курсу'
 
-    photo_id = message.photo[-1].file_id if message.photo else None
-    raw_text = (message.caption or '') if photo_id else (message.text or '')
 
-    if not photo_id and not raw_text.strip():
-        bot.send_message(
-            message.chat.id,
-            '⚠️ Поддерживаются только текстовые сообщения или фото с подписью. Рассылка отменена.',
-        )
-        return
-
-    bound_chats = []
+def _resolve_broadcast_target(payload):
+    payload = payload or {}
+    target = payload.get('target', 'all')
     recipients = []
     vk_recipients = []
-    target_label = ''
-    display = (payload or {}).get('display', '')
+    bound_chats = []
     with db_connection() as conn:
         cursor = conn.cursor()
         if target == 'all':
@@ -1847,7 +2440,6 @@ def process_broadcast_content(message, payload):
             recipients = [r[0] for r in cursor.fetchall()]
             cursor.execute('SELECT vk_user_id FROM vk_users WHERE COALESCE(is_blocked, 0) = 0')
             vk_recipients = [r[0] for r in cursor.fetchall()]
-            target_label = 'всем пользователям'
         elif target == 'starostas':
             cursor.execute(
                 'SELECT user_id FROM users WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0 '
@@ -1859,11 +2451,34 @@ def process_broadcast_content(message, payload):
                 'SELECT vk_user_id FROM vk_users WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0'
             )
             vk_recipients = [r[0] for r in cursor.fetchall()]
-            target_label = 'всем старостам групп'
+        elif target == 'starostas_filter':
+            fac = payload.get('faculty', '')
+            crs = payload.get('course')
+            sql_tg = (
+                'SELECT user_id FROM users WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0 '
+                'AND LOWER(COALESCE(username, "")) != ?'
+            )
+            params_tg = [ADMIN_USERNAME.lower()]
+            sql_vk = 'SELECT vk_user_id FROM vk_users WHERE COALESCE(is_starosta, 0) = 1 AND COALESCE(is_blocked, 0) = 0'
+            params_vk = []
+            if fac:
+                sql_tg += ' AND faculty = ?'
+                params_tg.append(fac)
+                sql_vk += ' AND faculty = ?'
+                params_vk.append(fac)
+            if crs:
+                sql_tg += ' AND course = ?'
+                params_tg.append(int(crs))
+                sql_vk += ' AND course = ?'
+                params_vk.append(int(crs))
+            cursor.execute(sql_tg, params_tg)
+            recipients = [r[0] for r in cursor.fetchall()]
+            cursor.execute(sql_vk, params_vk)
+            vk_recipients = [r[0] for r in cursor.fetchall()]
         elif target == 'starosta_one':
-            platform = (payload or {}).get('platform', 'tg')
+            platform = payload.get('platform', 'tg')
             try:
-                t_id = int((payload or {}).get('target_id') or 0)
+                t_id = int(payload.get('target_id') or 0)
             except (TypeError, ValueError):
                 t_id = 0
             if platform == 'vk':
@@ -1880,10 +2495,9 @@ def process_broadcast_content(message, payload):
                     (t_id,),
                 )
                 recipients = [r[0] for r in cursor.fetchall()]
-            target_label = f'старосте {display or t_id}'
         elif target == 'group':
-            fac_code = (payload or {}).get('faculty', '')
-            grp_name = (payload or {}).get('group_name', '')
+            fac_code = payload.get('faculty', '')
+            grp_name = payload.get('group_name', '')
             cursor.execute(
                 'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
                 'AND group_name = ? AND COALESCE(is_blocked, 0) = 0',
@@ -1897,7 +2511,6 @@ def process_broadcast_content(message, payload):
                 (fac_code, grp_name),
             )
             vk_recipients = [r[0] for r in cursor.fetchall()]
-            target_label = f'группе {grp_name} [{get_faculty_short(fac_code)}]'
         elif str(target).startswith('fac_'):
             fac_code = str(target).replace('fac_', '')
             cursor.execute(
@@ -1910,7 +2523,6 @@ def process_broadcast_content(message, payload):
                 (fac_code,),
             )
             vk_recipients = [r[0] for r in cursor.fetchall()]
-            target_label = f'факультету {get_faculty_short(fac_code)}'
         else:
             cursor.execute(
                 'SELECT user_id FROM users WHERE course = ? AND COALESCE(is_blocked, 0) = 0',
@@ -1922,47 +2534,380 @@ def process_broadcast_content(message, payload):
                 (int(target),),
             )
             vk_recipients = [r[0] for r in cursor.fetchall()]
-            target_label = f'{target} курсу'
-
     all_targets = recipients + [cid for cid in bound_chats if cid not in recipients]
-    if not all_targets and not vk_recipients:
-        bot.send_message(
-            message.chat.id,
-            f'⚠️ Получатели не найдены: {esc(target_label)}.\nРассылка не отправлена.',
-            parse_mode='HTML',
-        )
-        return
+    return {
+        'recipients': recipients,
+        'vk_recipients': vk_recipients,
+        'all_targets': all_targets,
+        'bound_chats': bound_chats,
+        'target_label': _broadcast_target_label(payload),
+        'is_starosta_bc': target in ('starostas', 'starosta_one', 'starostas_filter'),
+    }
 
-    is_starosta_bc = target in ('starostas', 'starosta_one')
+
+def _broadcast_prompt_markup(back_cb=None, back_label='🔙 Назад'):
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton('🕒 Отложенная отправка', callback_data='bc_schedule_menu'))
+    if back_cb:
+        kb.add(InlineKeyboardButton(back_label, callback_data=back_cb))
+    return kb
+
+
+def _broadcast_texts(payload, raw_text, photo_id='', doc_file_id=''):
+    is_starosta_bc = (payload or {}).get('target') in ('starostas', 'starosta_one', 'starostas_filter')
     header = (
         '📢 <b>ВАЖНОЕ ОБЪЯВЛЕНИЕ ДЛЯ СТАРОСТ</b>\n\n'
         if is_starosta_bc else '📢 <b>ВАЖНОЕ ОБЪЯВЛЕНИЕ</b>\n\n'
     )
     formatted_text = header + esc(raw_text) if raw_text else header.strip()
+    vk_header = '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ ДЛЯ СТАРОСТ' if is_starosta_bc else '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ'
+    vk_text = f'{vk_header}\n\n{raw_text}' if raw_text else vk_header
+    return formatted_text, vk_text, is_starosta_bc
 
-    text_chunks = None if photo_id else split_long_html_message(formatted_text, max_len=3900)
+
+def _create_broadcast_job(admin_chat_id, admin_id, payload, raw_text, photo_id, doc_file_id, doc_file_name, status, send_at=0):
+    with db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            'INSERT INTO broadcast_jobs (created_at, send_at, admin_chat_id, admin_id, payload_json, raw_text, '
+            'photo_id, doc_file_id, doc_file_name, status, target_label) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                now_local().strftime('%Y-%m-%d %H:%M:%S'),
+                float(send_at or 0),
+                int(admin_chat_id),
+                int(admin_id),
+                json.dumps(payload or {}, ensure_ascii=False),
+                str(raw_text or ''),
+                str(photo_id or ''),
+                str(doc_file_id or ''),
+                str(doc_file_name or ''),
+                str(status or 'pending'),
+                _broadcast_target_label(payload),
+            ),
+        )
+        return cursor.lastrowid
+
+
+def _dispatch_broadcast_job(job_id):
+    with db_connection() as conn:
+        job = conn.execute(
+            'SELECT id, admin_chat_id, admin_id, payload_json, raw_text, photo_id, doc_file_id, doc_file_name, status '
+            'FROM broadcast_jobs WHERE id = ?',
+            (int(job_id),),
+        ).fetchone()
+    if not job:
+        return {'ok': False, 'error': 'not_found'}
+    job_id, admin_chat_id, _admin_id, payload_json, raw_text, photo_id, doc_file_id, doc_file_name, _status = job
+    try:
+        payload = json.loads(payload_json or '{}')
+    except Exception:
+        payload = {}
+    res = _resolve_broadcast_target(payload)
+    all_targets = res['all_targets']
+    vk_recipients = res['vk_recipients']
+    target_label = res['target_label']
+    if not all_targets and not vk_recipients:
+        with db_connection() as conn:
+            conn.execute(
+                "UPDATE broadcast_jobs SET status = 'no_recipients', sent_at = ?, target_label = ? WHERE id = ?",
+                (time.time(), target_label, job_id),
+            )
+        return {'ok': False, 'error': 'no_recipients', 'target_label': target_label}
+
+    now_ts = time.time()
+    with db_connection() as conn:
+        cursor = conn.cursor()
+        for u_id in all_targets:
+            cursor.execute(
+                'INSERT INTO broadcast_deliveries (job_id, platform, recipient_id, status, error, attempts, updated_at) '
+                'VALUES (?, "tg", ?, "pending", "", 1, ?) '
+                'ON CONFLICT(job_id, platform, recipient_id) DO UPDATE SET '
+                'status = "pending", error = "", attempts = attempts + 1, updated_at = excluded.updated_at',
+                (job_id, int(u_id), now_ts),
+            )
+        for vk_uid in vk_recipients:
+            cursor.execute(
+                'INSERT INTO broadcast_deliveries (job_id, platform, recipient_id, status, error, attempts, updated_at) '
+                'VALUES (?, "vk", ?, "pending", "", 1, ?) '
+                'ON CONFLICT(job_id, platform, recipient_id) DO UPDATE SET '
+                'status = "pending", error = "", attempts = attempts + 1, updated_at = excluded.updated_at',
+                (job_id, int(vk_uid), now_ts),
+            )
+        cursor.execute(
+            "UPDATE broadcast_jobs SET status = 'sending', sent_at = ?, target_label = ? WHERE id = ?",
+            (now_ts, target_label, job_id),
+        )
+
+    formatted_text, vk_bc_text, _is_st = _broadcast_texts(payload, raw_text, photo_id, doc_file_id)
+    text_chunks = None if (photo_id or doc_file_id) else split_long_html_message(formatted_text, max_len=3900)
     for u_id in all_targets:
         if photo_id:
-            enqueue_hw_media(u_id, [photo_id], formatted_text)
+            enqueue_hw_media(u_id, [photo_id], formatted_text, broadcast_job_id=job_id)
+        elif doc_file_id:
+            enqueue_hw_media(
+                u_id, [], formatted_text, doc_file_id=doc_file_id, doc_file_name=doc_file_name,
+                broadcast_job_id=job_id,
+            )
         else:
             for ch in text_chunks:
-                enqueue_message(u_id, ch, parse_mode='HTML')
+                enqueue_message(u_id, ch, parse_mode='HTML', broadcast_job_id=job_id)
+    for vk_uid in vk_recipients:
+        core.enqueue_vk_message(vk_uid, vk_bc_text, broadcast_job_id=job_id)
+        if not callable(core.VK_SEND_HOOK):
+            core.update_broadcast_delivery(job_id, 'vk', vk_uid, 'error', 'VK-бот выключен')
+    return {
+        'ok': True,
+        'job_id': job_id,
+        'target_label': target_label,
+        'tg_count': len(all_targets),
+        'bound_chats': len(res['bound_chats']),
+        'vk_count': len(vk_recipients),
+    }
 
-    if vk_recipients:
-        vk_header = '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ ДЛЯ СТАРОСТ' if is_starosta_bc else '📢 ВАЖНОЕ ОБЪЯВЛЕНИЕ'
-        vk_bc_text = f'{vk_header}\n\n{raw_text}' if raw_text else vk_header
-        for vk_uid in vk_recipients:
-            core.enqueue_vk_message(vk_uid, vk_bc_text)
 
-    chats_note = f' (+ бесед: {len(bound_chats)})' if bound_chats else ''
-    vk_note = f' · VK: {len(vk_recipients)}' if vk_recipients else ''
-    bot.send_message(
-        message.chat.id,
-        f'🚀 <b>Рассылка поставлена в фоновую очередь!</b>\n\n'
-        f'🎯 <b>Аудитория:</b> {esc(target_label)}\n'
-        f'👥 <b>Получателей в очереди:</b> TG: {len(recipients)}{chats_note}{vk_note}\n'
-        f'⚡ <i>Сообщения плавно доставляются в фоне без блокировки бота.</i>',
-        parse_mode='HTML',
+def build_broadcast_report(job_id):
+    rep = core.get_broadcast_report(job_id)
+    if not rep:
+        return '⚠️ Рассылка не найдена (возможно, удалена).', None
+    job = rep['job']
+    counts = rep['counts']
+    j_id, created_at, send_at, _admin_chat, status, raw_text, target_label, sent_at = job
+    status_map = {
+        'scheduled': '🕒 Запланирована',
+        'pending': '⏳ Ожидает',
+        'sending': '🚀 Отправляется',
+        'sent': '📤 Отправлена в очередь',
+        'no_recipients': '⚠️ Получатели не найдены',
+    }
+    st_lbl = status_map.get(str(status), str(status))
+    lines = [
+        f'📊 <b>ОТЧЁТ О РАССЫЛКЕ #{j_id}</b>',
+        f'<blockquote>🎯 <b>Аудитория:</b> {esc(target_label or "—")}',
+        f'📌 <b>Статус:</b> {st_lbl}',
+        f'🕒 <b>Создана:</b> {esc(created_at or "—")}',
+    ]
+    if status == 'scheduled' and send_at:
+        try:
+            when_str = datetime.fromtimestamp(float(send_at), LOCAL_TZ).strftime('%d.%m.%Y %H:%M')
+        except Exception:
+            when_str = '—'
+        lines.append(f'⏰ <b>Отправка:</b> {when_str}')
+    elif sent_at:
+        try:
+            when_str = datetime.fromtimestamp(float(sent_at), LOCAL_TZ).strftime('%d.%m.%Y %H:%M')
+        except Exception:
+            when_str = '—'
+        lines.append(f'📤 <b>Запущена:</b> {when_str}')
+    lines.append('</blockquote>')
+    if raw_text:
+        lines.append(f'\n📝 <i>{esc(short_text(raw_text, 120))}</i>')
+    lines.append('')
+    for title, key in (('📱 <b>Telegram</b>', 'tg'), ('🔵 <b>ВКонтакте</b>', 'vk')):
+        c = counts.get(key, {})
+        total = sum(c.values())
+        if total == 0:
+            continue
+        lines.append(
+            f'{title}: всего <b>{total}</b>\n'
+            f'   ✅ доставлено: <b>{c.get("ok", 0)}</b> • ⏳ в очереди: <b>{c.get("pending", 0)}</b> • '
+            f'❌ ошибок: <b>{c.get("error", 0)}</b> • 🚫 блок: <b>{c.get("blocked", 0)}</b>'
+        )
+    if not counts:
+        lines.append('<i>Доставки ещё не запускались (рассылка запланирована).</i>')
+    errors = []
+    try:
+        with db_connection() as conn:
+            errors = conn.execute(
+                "SELECT platform, recipient_id, error FROM broadcast_deliveries "
+                "WHERE job_id = ? AND status = 'error' ORDER BY recipient_id LIMIT 5",
+                (int(j_id),),
+            ).fetchall()
+    except Exception:
+        errors = []
+    if errors:
+        lines.append('\n⚠️ <b>Последние ошибки:</b>')
+        for plat, rid, err in errors:
+            lines.append(f'• {plat.upper()} {rid}: {esc(short_text(err or "ошибка", 40))}')
+    failed_total = sum(
+        1 for c in counts.values() for st_key, cnt in c.items() if st_key == 'error' for _ in range(int(cnt or 0))
+    )
+    markup = InlineKeyboardMarkup(row_width=2)
+    if failed_total > 0:
+        markup.row(InlineKeyboardButton('🔁 Повторить недоставленные', callback_data=f'bc_retry_{j_id}'))
+    markup.row(
+        InlineKeyboardButton('🔄 Обновить отчёт', callback_data=f'bc_report_{j_id}'),
+        InlineKeyboardButton('📣 Новая рассылка', callback_data='spec_broadcast'),
+    )
+    return '\n'.join(lines), markup
+
+
+def _send_broadcast_report_message(chat_id, job_id, prefix='🚀 <b>Рассылка поставлена в фоновую очередь!</b>'):
+    text, markup = build_broadcast_report(job_id)
+    try:
+        bot.send_message(chat_id, f'{prefix}\n\n{text}', reply_markup=markup, parse_mode='HTML')
+    except Exception as e:
+        print(f'Ошибка отправки отчёта рассылки: {e}')
+
+
+def retry_failed_broadcast(job_id):
+    with db_connection() as conn:
+        job = conn.execute(
+            'SELECT id, payload_json, raw_text, photo_id, doc_file_id, doc_file_name FROM broadcast_jobs WHERE id = ?',
+            (int(job_id),),
+        ).fetchone()
+        failed = conn.execute(
+            "SELECT platform, recipient_id FROM broadcast_deliveries "
+            "WHERE job_id = ? AND status NOT IN ('ok', 'blocked', 'pending')",
+            (int(job_id),),
+        ).fetchall()
+    if not job or not failed:
+        return 0, 0
+    j_id, payload_json, raw_text, photo_id, doc_file_id, doc_file_name = job
+    try:
+        payload = json.loads(payload_json or '{}')
+    except Exception:
+        payload = {}
+    formatted_text, vk_bc_text, _is_st = _broadcast_texts(payload, raw_text, photo_id, doc_file_id)
+    text_chunks = None if (photo_id or doc_file_id) else split_long_html_message(formatted_text, max_len=3900)
+    tg_retried = 0
+    vk_retried = 0
+    now_ts = time.time()
+    with db_connection() as conn:
+        for platform, rid in failed:
+            conn.execute(
+                "UPDATE broadcast_deliveries SET status = 'pending', error = '', attempts = attempts + 1, updated_at = ? "
+                "WHERE job_id = ? AND platform = ? AND recipient_id = ?",
+                (now_ts, int(j_id), platform, int(rid)),
+            )
+    for platform, rid in failed:
+        if platform == 'tg':
+            if photo_id:
+                enqueue_hw_media(rid, [photo_id], formatted_text, broadcast_job_id=int(j_id))
+            elif doc_file_id:
+                enqueue_hw_media(
+                    rid, [], formatted_text, doc_file_id=doc_file_id, doc_file_name=doc_file_name,
+                    broadcast_job_id=int(j_id),
+                )
+            else:
+                for ch in text_chunks:
+                    enqueue_message(rid, ch, parse_mode='HTML', broadcast_job_id=int(j_id))
+            tg_retried += 1
+        elif platform == 'vk':
+            core.enqueue_vk_message(rid, vk_bc_text, broadcast_job_id=int(j_id))
+            if not callable(core.VK_SEND_HOOK):
+                core.update_broadcast_delivery(int(j_id), 'vk', rid, 'error', 'VK-бот выключен')
+            vk_retried += 1
+    return tg_retried, vk_retried
+
+
+def process_scheduled_broadcasts():
+    now_ts = time.time()
+    with db_connection() as conn:
+        due = conn.execute(
+            "SELECT id, admin_chat_id FROM broadcast_jobs WHERE status = 'scheduled' AND send_at <= ? ORDER BY id ASC",
+            (now_ts,),
+        ).fetchall()
+    sent_cnt = 0
+    for job_id, admin_chat_id in due:
+        with db_connection() as conn:
+            cur = conn.execute(
+                "UPDATE broadcast_jobs SET status = 'sending' WHERE id = ? AND status = 'scheduled'",
+                (int(job_id),),
+            )
+            if cur.rowcount == 0:
+                continue
+        try:
+            res = _dispatch_broadcast_job(job_id)
+            sent_cnt += 1
+            if admin_chat_id:
+                if res.get('ok'):
+                    _send_broadcast_report_message(admin_chat_id, job_id, prefix='⏰ <b>Отложенная рассылка отправлена!</b>')
+                else:
+                    bot.send_message(
+                        admin_chat_id,
+                        f'⚠️ Отложенная рассылка #{job_id} не отправлена: получатели не найдены.',
+                        parse_mode='HTML',
+                    )
+        except Exception as e:
+            print(f'Ошибка отправки отложенной рассылки #{job_id}: {e}')
+    return sent_cnt
+
+
+def process_broadcast_content(message, payload):
+    payload = dict(payload or {})
+    target = payload.get('target', 'all')
+    try:
+        delay_minutes = int(payload.get('delay_minutes') or 0)
+    except (TypeError, ValueError):
+        delay_minutes = 0
+    clear_user_state(message.chat.id)
+    if message.text and message.text.strip().lower() in ['отмена', '/cancel', '/start']:
+        bot.send_message(message.chat.id, '❌ Рассылка отменена.')
+        return
+
+    photo_obj = getattr(message, 'photo', None)
+    doc_obj = getattr(message, 'document', None)
+    photo_id = photo_obj[-1].file_id if photo_obj else ''
+    doc_id = doc_obj.file_id if doc_obj else ''
+    doc_name = (doc_obj.file_name or 'Файл') if doc_obj else ''
+    has_media = bool(photo_id or doc_id)
+    raw_text = (message.caption or '') if has_media else (message.text or '')
+
+    if not has_media and not raw_text.strip():
+        bot.send_message(
+            message.chat.id,
+            '⚠️ Поддерживаются текстовые сообщения, фото или документ с подписью. Рассылка отменена.',
+        )
+        return
+
+    if delay_minutes > 0:
+        send_at = time.time() + delay_minutes * 60
+        job_id = _create_broadcast_job(
+            message.chat.id, message.from_user.id, payload, raw_text, photo_id, doc_id, doc_name,
+            status='scheduled', send_at=send_at,
+        )
+        target_label = _broadcast_target_label(payload)
+        when_str = datetime.fromtimestamp(send_at, LOCAL_TZ).strftime('%d.%m.%Y %H:%M')
+        log_admin_action(
+            message.from_user.id, 'broadcast_scheduled',
+            f'{target_label}; через {delay_minutes} мин; job #{job_id}',
+        )
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(InlineKeyboardButton('🔄 Статус рассылки', callback_data=f'bc_report_{job_id}'))
+        bot.send_message(
+            message.chat.id,
+            f'⏳ <b>Рассылка запланирована!</b>\n\n'
+            f'🎯 <b>Аудитория:</b> {esc(target_label)}\n'
+            f'🕒 <b>Отправка:</b> <b>{when_str}</b>\n'
+            f'🆔 <i>Рассылка #{job_id}</i>\n\n'
+            f'<i>Сообщение уйдёт автоматически в фоне. Текущий текст/фото сохранён.</i>',
+            reply_markup=kb,
+            parse_mode='HTML',
+        )
+        return
+
+    target_tmp = _broadcast_target_label(payload)
+    job_id = _create_broadcast_job(
+        message.chat.id, message.from_user.id, payload, raw_text, photo_id, doc_id, doc_name,
+        status='sending', send_at=0,
+    )
+    res = _dispatch_broadcast_job(job_id)
+    if not res.get('ok'):
+        bot.send_message(
+            message.chat.id,
+            f'⚠️ Получатели не найдены: {esc(target_tmp)}.\nРассылка не отправлена.',
+            parse_mode='HTML',
+        )
+        return
+    log_admin_action(
+        message.from_user.id, 'broadcast',
+        f"{res.get('target_label', target_tmp)}; TG: {res.get('tg_count', 0)} (+бесед {res.get('bound_chats', 0)}), "
+        f"VK: {res.get('vk_count', 0)}; job #{job_id}",
+    )
+    _send_broadcast_report_message(
+        message.chat.id, job_id,
+        prefix='🚀 <b>Рассылка поставлена в фоновую очередь!</b>',
     )
 
 
@@ -2166,7 +3111,8 @@ def process_manual_date_for_action(message, payload):
             )
             group_users = cursor.execute(
                 'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+                'AND COALESCE(notify_hw, 1) = 1',
                 (hw_fac, group_name),
             ).fetchall()
         bot.send_message(
@@ -2257,7 +3203,8 @@ def process_replacement_subject(message, payload):
         )
         cursor.execute(
             'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+            'AND COALESCE(notify_repl, 1) = 1',
             (fac_code, group_name),
         )
         group_users = cursor.fetchall()
@@ -2357,7 +3304,8 @@ def execute_delete_pair(chat_id, user_id, course, group_name, date_str, time_slo
 
         cursor.execute(
             'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+            'AND COALESCE(notify_repl, 1) = 1',
             (fac_code, group_name),
         )
         group_users = cursor.fetchall()
@@ -2483,7 +3431,7 @@ def show_active_changes(message):
 
 @bot.callback_query_handler(
     func=lambda call: call.data in ('repl_back_date', 'del_back_date', 'repl_datemanual', 'del_datemanual')
-    or call.data.startswith(('spec_', 'docx_', 'bc_target_', 'bc_group_', 'bc_grp_', 'bc_starosta_', 'bc_star_', 'repl_date_', 'del_date_', 'repl_pair_', 'del_pair_', 'rev_repl_', 'rev_canc_', 'adm_reply_'))
+    or call.data.startswith(('spec_', 'docx_', 'bc_target_', 'bc_group_', 'bc_grp_', 'bc_starosta_', 'bc_star_', 'bc_schedule_', 'bc_sched_', 'bc_report_', 'bc_retry_', 'repl_date_', 'del_date_', 'repl_pair_', 'del_pair_', 'rev_repl_', 'rev_canc_', 'adm_reply_'))
 )
 def handle_admin_and_replacements_callbacks(call):
     sync_username(call.from_user)
@@ -2510,6 +3458,35 @@ def handle_admin_and_replacements_callbacks(call):
             f'💬 Напиши ответ для пользователя <code>{t_uid}</code> (для отмены напиши «Отмена»):',
             parse_mode='HTML',
         )
+        return
+
+    if data.startswith('docx_preview_'):
+        if not is_admin_user(call.from_user):
+            return
+        token = data.replace('docx_preview_', '')
+        payload = get_pending_docx_import(token)
+        if not payload:
+            safe_edit_message_text(
+                '⚠️ Сессия импорта устарела. Отправь файл заново.', chat_id, msg_id,
+                reply_markup=InlineKeyboardMarkup().add(
+                    InlineKeyboardButton('🔙 В систему', callback_data='spec_sec_system')
+                ),
+            )
+            return
+        if payload.get('kind') == 'session':
+            text = build_session_preview_text(payload, payload.get('faculty_code'))
+            kb = InlineKeyboardMarkup(row_width=1)
+            kb.add(InlineKeyboardButton('🚀 Загрузить сессию', callback_data=f'docx_sessapply_{token}'))
+            kb.add(InlineKeyboardButton('❌ Отмена', callback_data=f'docx_cancel_{token}'))
+        else:
+            text = build_schedule_preview_text(payload, payload.get('faculty_code'))
+            kb = InlineKeyboardMarkup(row_width=1)
+            kb.add(InlineKeyboardButton('🚀 Применить расписание', callback_data=f'docx_apply_auto_{token}'))
+            kb.add(InlineKeyboardButton('📅 Изменить дату 1-й недели', callback_data=f'docx_apply_manual_{token}'))
+            kb.add(InlineKeyboardButton('❌ Отмена', callback_data=f'docx_cancel_{token}'))
+        if len(text) > 3900:
+            text = text[:3860] + '\n…'
+        safe_edit_message_text(text, chat_id, msg_id, reply_markup=kb, parse_mode='HTML')
         return
 
     if data.startswith('docx_setfac_'):
@@ -2660,6 +3637,68 @@ def handle_admin_and_replacements_callbacks(call):
         )
         return
 
+    if data == 'spec_undo_import_ask':
+        if not is_admin_user(call.from_user):
+            return
+        last_bk = get_last_import_backup()
+        if not last_bk:
+            safe_edit_message_text(
+                'ℹ️ Нет импортов, которые можно откатить.',
+                chat_id,
+                msg_id,
+                reply_markup=InlineKeyboardMarkup().add(
+                    InlineKeyboardButton('🔙 В систему', callback_data='spec_sec_system')
+                ),
+            )
+            return
+        _bid, bk_created, _bk_admin, bk_kind, bk_fac, bk_summary, _bk_pl = last_bk
+        kind_lbl = 'расписание факультета' if bk_kind == 'schedule' else 'расписание сессии'
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(InlineKeyboardButton('✅ Да, отменить импорт', callback_data='spec_undo_import_apply'))
+        kb.add(InlineKeyboardButton('❌ Нет, оставить', callback_data='spec_sec_system'))
+        safe_edit_message_text(
+            f'↩️ <b>ОТМЕНИТЬ ПОСЛЕДНИЙ ИМПОРТ?</b>\n\n'
+            f'<blockquote>📦 <b>Тип:</b> {kind_lbl}\n'
+            f'🏛 <b>Факультет:</b> {esc(get_faculty_short(bk_fac))}\n'
+            f'🕒 <b>Импорт от:</b> {esc(bk_created)}\n'
+            f'📊 <b>Что было загружено:</b> {esc(bk_summary)}</blockquote>\n\n'
+            f'<i>Бот восстановит предыдущее расписание/сессию, настройки и вернёт замены факультета. '
+            f'Если импорт запускался со сбросом учебного года, пользователям может понадобиться заново выбрать группу.</i>',
+            chat_id,
+            msg_id,
+            reply_markup=kb,
+            parse_mode='HTML',
+        )
+        return
+
+    if data == 'spec_undo_import_apply':
+        if not is_admin_user(call.from_user):
+            return
+        ok, res_info = undo_last_import_backup(user_id)
+        kb = InlineKeyboardMarkup(row_width=1)
+        kb.add(InlineKeyboardButton('🔙 В систему', callback_data='spec_sec_system'))
+        if ok:
+            kind, summary = (res_info.split('|', 1) + [''])[:2]
+            kind_lbl = 'расписание' if kind == 'schedule' else 'сессию'
+            safe_edit_message_text(
+                f'✅ <b>ИМПОРТ ОТМЕНЁН!</b>\n\n'
+                f'Восстановлено предыдущее состояние: {kind_lbl} (<i>{esc(summary)}</i>).\n'
+                f'<i>Изменения уже действуют для пользователей.</i>',
+                chat_id,
+                msg_id,
+                reply_markup=kb,
+                parse_mode='HTML',
+            )
+        else:
+            safe_edit_message_text(
+                f'⚠️ Не удалось отменить импорт:\n<code>{esc(res_info)}</code>',
+                chat_id,
+                msg_id,
+                reply_markup=kb,
+                parse_mode='HTML',
+            )
+        return
+
     if data == 'spec_back':
         clear_user_state(user_id)
         open_special_menu(chat_id, call.from_user, msg_id)
@@ -2717,7 +3756,7 @@ def handle_admin_and_replacements_callbacks(call):
         if not target_grp:
             return
         new_val = not is_session_mode_enabled(target_fac, target_grp)
-        toggle_group_session_mode_and_notify(target_fac, target_grp, new_val)
+        toggle_group_session_mode_and_notify(target_fac, target_grp, new_val, actor_user=call.from_user)
         # Обновляем нижнее меню и самому старосте, даже если у него выключены общие пуши
         u_self = get_user_data(user_id)
         if u_self and u_self[5] != 1 and u_self[1] == target_grp:
@@ -2764,7 +3803,7 @@ def handle_admin_and_replacements_callbacks(call):
         if not is_admin_user(call.from_user):
             return
         new_enabled = data.endswith('_1')
-        groups_cnt, tg_cnt, vk_cnt = set_session_mode_all(new_enabled, notify=True)
+        groups_cnt, tg_cnt, vk_cnt = set_session_mode_all(new_enabled, notify=True, actor_user=call.from_user)
         status_txt = 'ВКЛЮЧЁН' if new_enabled else 'ВЫКЛЮЧЕН'
         res_markup = InlineKeyboardMarkup(row_width=1)
         res_markup.add(
@@ -2781,6 +3820,40 @@ def handle_admin_and_replacements_callbacks(call):
             reply_markup=res_markup,
             parse_mode='HTML',
         )
+        return
+
+    if data == 'spec_csv_menu':
+        if not is_admin_user(call.from_user):
+            return
+        open_csv_export_menu(chat_id, msg_id)
+        return
+
+    if data.startswith('spec_csv_'):
+        if not is_admin_user(call.from_user):
+            return
+        kind = data.replace('spec_csv_', '')
+        try:
+            fname, csv_bytes = build_csv_export(kind)
+        except Exception as e_csv:
+            fname, csv_bytes = None, None
+            bot.send_message(chat_id, f'⚠️ Ошибка экспорта CSV: <code>{esc(e_csv)}</code>', parse_mode='HTML')
+        if csv_bytes:
+            bio = io.BytesIO(csv_bytes)
+            bio.name = fname or f'export_{kind}.csv'
+            title_map = {
+                'users': 'Пользователи', 'groups': 'Группы', 'starostas': 'Старосты',
+                'clicks': 'Клики', 'audit': 'Журнал администраторов', 'broadcasts': 'Рассылки',
+            }
+            try:
+                bot.send_document(
+                    chat_id,
+                    bio,
+                    caption=f'📥 <b>CSV-экспорт: {title_map.get(kind, kind)}</b>',
+                    parse_mode='HTML',
+                )
+                log_admin_action(call.from_user.id, 'csv_export', f'{kind}: {fname}')
+            except Exception as e_send:
+                bot.send_message(chat_id, f'⚠️ Не удалось отправить файл: <code>{esc(e_send)}</code>', parse_mode='HTML')
         return
 
     if data == 'spec_stats':
@@ -3026,15 +4099,94 @@ def handle_admin_and_replacements_callbacks(call):
         safe_edit_message_text(
             f'📣 <b>Аудитория:</b> {esc(grp_name)} [{esc(get_faculty_short(fac_code))}]\n'
             f'<i>(также отправится в привязанную беседу группы, если она есть)</i>\n\n'
-            f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
             f'<i>Для отмены напиши «Отмена».</i>',
             chat_id,
             msg_id,
+            reply_markup=_broadcast_prompt_markup('bc_group_pick_fac', '🔙 Выбрать другую группу'),
             parse_mode='HTML',
         )
         return
 
     if data == 'bc_starosta_noop':
+        return
+
+    if data == 'bc_star_fac_pick':
+        if not is_admin_user(call.from_user):
+            return
+        clear_user_state(user_id)
+        markup = InlineKeyboardMarkup(row_width=2)
+        btns = [
+            InlineKeyboardButton(f'🏛 {get_faculty_short(f)}', callback_data=f'bc_target_starostas_fac_{f}')
+            for f in FACULTY_ORDER
+        ]
+        markup.add(*btns)
+        markup.add(InlineKeyboardButton('🔙 К рассылке', callback_data='spec_broadcast'))
+        safe_edit_message_text(
+            '👑 <b>СТАРОСТАМ ПО ФАКУЛЬТЕТУ</b>\n\nВыбери факультет:',
+            chat_id,
+            msg_id,
+            reply_markup=markup,
+            parse_mode='HTML',
+        )
+        return
+
+    if data == 'bc_star_crs_pick':
+        if not is_admin_user(call.from_user):
+            return
+        clear_user_state(user_id)
+        all_courses = sorted({c for courses in core.FACULTY_STRUCTURE.values() for c in courses.keys()})
+        markup = InlineKeyboardMarkup(row_width=3)
+        for c in all_courses:
+            markup.add(InlineKeyboardButton(f'🎓 {c} курс', callback_data=f'bc_target_starostas_crs_{c}'))
+        markup.add(InlineKeyboardButton('🔙 К рассылке', callback_data='spec_broadcast'))
+        safe_edit_message_text(
+            '👑 <b>СТАРОСТАМ ПО КУРСУ</b>\n\nВыбери курс:',
+            chat_id,
+            msg_id,
+            reply_markup=markup,
+            parse_mode='HTML',
+        )
+        return
+
+    if data.startswith('bc_target_starostas_fac_') or data.startswith('bc_target_starostas_crs_'):
+        if not is_admin_user(call.from_user):
+            return
+        clear_user_state(user_id)
+        if data.startswith('bc_target_starostas_fac_'):
+            fac = data.replace('bc_target_starostas_fac_', '')
+            payload = {'target': 'starostas_filter', 'faculty': fac}
+            cnt = len(_get_broadcast_starostas(faculty=fac))
+            aud_lbl = f'старостам факультета {get_faculty_short(fac)}'
+            back_cb = 'bc_star_fac_pick'
+        else:
+            crs = int(data.replace('bc_target_starostas_crs_', ''))
+            payload = {'target': 'starostas_filter', 'course': crs}
+            cnt = len(_get_broadcast_starostas(course=crs))
+            aud_lbl = f'старостам {crs} курса'
+            back_cb = 'bc_star_crs_pick'
+        if cnt == 0:
+            empty_kb = InlineKeyboardMarkup()
+            empty_kb.add(InlineKeyboardButton('🔙 Назад', callback_data=back_cb))
+            safe_edit_message_text(
+                f'👑 <b>{esc(aud_lbl.capitalize())}</b>\n\n'
+                '✨ <i>Старосты для этой аудитории не найдены.</i>',
+                chat_id,
+                msg_id,
+                reply_markup=empty_kb,
+                parse_mode='HTML',
+            )
+            return
+        set_user_state(user_id, 'awaiting_broadcast', payload)
+        safe_edit_message_text(
+            f'📣 <b>Аудитория:</b> {esc(aud_lbl)} (<b>{cnt}</b> чел.)\n\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
+            f'<i>Для отмены напиши «Отмена».</i>',
+            chat_id,
+            msg_id,
+            reply_markup=_broadcast_prompt_markup(back_cb, '🔙 Выбрать другую аудиторию'),
+            parse_mode='HTML',
+        )
         return
 
     if data.startswith('bc_starosta_pick_'):
@@ -3075,12 +4227,11 @@ def handle_admin_and_replacements_callbacks(call):
             'target_id': target_id,
             'display': chosen['label'],
         })
-        pick_kb = InlineKeyboardMarkup()
-        pick_kb.add(InlineKeyboardButton('🔙 Выбрать другого', callback_data='bc_starosta_pick_0'))
+        pick_kb = _broadcast_prompt_markup('bc_starosta_pick_0', '🔙 Выбрать другого')
         safe_edit_message_text(
             f'📣 <b>Аудитория:</b> {esc(chosen["label"])}\n'
             f'<i>Сообщение получит только этот староста ({("VK" if platform == "vk" else "Telegram")}).</i>\n\n'
-            f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
             f'<i>Для отмены напиши «Отмена».</i>',
             chat_id,
             msg_id,
@@ -3109,11 +4260,12 @@ def handle_admin_and_replacements_callbacks(call):
         set_user_state(user_id, 'awaiting_broadcast', {'target': 'starostas'})
         safe_edit_message_text(
             f'📣 <b>Аудитория:</b> все старосты групп (<b>{starostas_cnt}</b> чел.)\n\n'
-            f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
             f'<i>Старосты получат сообщение и в Telegram, и во ВКонтакте.</i>\n'
             f'<i>Для отмены напиши «Отмена».</i>',
             chat_id,
             msg_id,
+            reply_markup=_broadcast_prompt_markup('spec_broadcast', '🔙 К рассылке'),
             parse_mode='HTML',
         )
         return
@@ -3132,12 +4284,132 @@ def handle_admin_and_replacements_callbacks(call):
         set_user_state(user_id, 'awaiting_broadcast', {'target': target})
         safe_edit_message_text(
             f'📣 <b>Аудитория:</b> {target_label}\n\n'
-            f'Теперь отправь текст объявления (можно прикрепить фото с подписью).\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
             f'<i>Для отмены напиши «Отмена».</i>',
             chat_id,
             msg_id,
+            reply_markup=_broadcast_prompt_markup('spec_broadcast', '🔙 К рассылке'),
             parse_mode='HTML',
         )
+        return
+
+    if data == 'bc_schedule_menu':
+        if not is_admin_user(call.from_user):
+            return
+        st_name, st_pl = get_user_state(user_id)
+        if st_name != 'awaiting_broadcast' or not (st_pl or {}).get('target'):
+            try:
+                bot.answer_callback_query(call.id, '⚠️ Сначала выбери аудитории рассылки', show_alert=True)
+            except Exception:
+                pass
+            return
+        cur_delay = int((st_pl or {}).get('delay_minutes') or 0)
+        kb = InlineKeyboardMarkup(row_width=2)
+        for mins, lbl in ((30, '🕒 Через 30 минут'), (60, '🕒 Через 1 час'), (180, '🕒 Через 3 часа'), (1440, '🕒 Через 24 часа')):
+            mark = '• ' if cur_delay == mins else ''
+            kb.add(InlineKeyboardButton(f'{mark}{lbl}', callback_data=f'bc_sched_set_{mins}'))
+        kb.add(InlineKeyboardButton('⚡ Отправить сейчас', callback_data='bc_sched_set_0'))
+        kb.add(InlineKeyboardButton('🔙 Назад', callback_data='bc_sched_back'))
+        aud_lbl = _broadcast_target_label(st_pl)
+        safe_edit_message_text(
+            f'🕒 <b>ОТЛОЖЕННАЯ РАССЫЛКА</b>\n\n'
+            f'🎯 <b>Аудитория:</b> {esc(aud_lbl)}\n'
+            f'Выбери, через сколько отправить сообщение после того, как пришлёшь текст/фото/документ:',
+            chat_id,
+            msg_id,
+            reply_markup=kb,
+            parse_mode='HTML',
+        )
+        return
+
+    if data.startswith('bc_sched_set_'):
+        if not is_admin_user(call.from_user):
+            return
+        st_name, st_pl = get_user_state(user_id)
+        if st_name != 'awaiting_broadcast' or not (st_pl or {}).get('target'):
+            try:
+                bot.answer_callback_query(call.id, '⚠️ Сессия рассылки устарела. Начни заново из /broadcast', show_alert=True)
+            except Exception:
+                pass
+            return
+        mins_raw = data.replace('bc_sched_set_', '')
+        delay_minutes = int(mins_raw) if mins_raw.isdigit() else 0
+        st_pl = dict(st_pl)
+        st_pl['delay_minutes'] = delay_minutes
+        set_user_state(user_id, 'awaiting_broadcast', st_pl)
+        aud_lbl = _broadcast_target_label(st_pl)
+        if delay_minutes > 0:
+            delay_lbl = f'через {delay_minutes} мин.' if delay_minutes < 60 else (
+                f'через {delay_minutes // 60} ч.' if delay_minutes < 1440 else 'через 24 часа'
+            )
+        else:
+            delay_lbl = 'сразу после получения сообщения'
+        try:
+            bot.answer_callback_query(call.id, f'🕒 Отправка: {delay_lbl}')
+        except Exception:
+            pass
+        safe_edit_message_text(
+            f'📣 <b>Аудитория:</b> {esc(aud_lbl)}\n'
+            f'🕒 <b>Отправка:</b> {esc(delay_lbl)}\n\n'
+            f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
+            f'<i>Для отмены напиши «Отмена».</i>',
+            chat_id,
+            msg_id,
+            reply_markup=_broadcast_prompt_markup('spec_broadcast', '🔙 К рассылке'),
+            parse_mode='HTML',
+        )
+        return
+
+    if data == 'bc_sched_back':
+        if not is_admin_user(call.from_user):
+            return
+        st_name, st_pl = get_user_state(user_id)
+        if st_name == 'awaiting_broadcast' and st_pl:
+            aud_lbl = _broadcast_target_label(st_pl)
+            safe_edit_message_text(
+                f'📣 <b>Аудитория:</b> {esc(aud_lbl)}\n\n'
+                f'Теперь отправь текст объявления (можно прикрепить фото или документ с подписью).\n'
+                f'<i>Для отмены напиши «Отмена».</i>',
+                chat_id,
+                msg_id,
+                reply_markup=_broadcast_prompt_markup('spec_broadcast', '🔙 К рассылке'),
+                parse_mode='HTML',
+            )
+            return
+        open_broadcast_menu(chat_id, call.from_user, msg_id)
+        return
+
+    if data.startswith('bc_report_'):
+        if not is_admin_user(call.from_user):
+            return
+        jid_raw = data.replace('bc_report_', '')
+        if not jid_raw.isdigit():
+            return
+        rep_text, rep_kb = build_broadcast_report(int(jid_raw))
+        safe_edit_message_text(rep_text, chat_id, msg_id, reply_markup=rep_kb, parse_mode='HTML')
+        return
+
+    if data.startswith('bc_retry_'):
+        if not is_admin_user(call.from_user):
+            return
+        jid_raw = data.replace('bc_retry_', '')
+        if not jid_raw.isdigit():
+            return
+        jid = int(jid_raw)
+        tg_retried, vk_retried = retry_failed_broadcast(jid)
+        log_admin_action(
+            call.from_user.id, 'broadcast_retry',
+            f'job #{jid}: TG {tg_retried}, VK {vk_retried}',
+        )
+        try:
+            if tg_retried or vk_retried:
+                bot.answer_callback_query(call.id, f'🔁 Повторно отправлено: TG {tg_retried}, VK {vk_retried}')
+            else:
+                bot.answer_callback_query(call.id, 'ℹ️ Недоставленных получателей нет')
+        except Exception:
+            pass
+        rep_text, rep_kb = build_broadcast_report(jid)
+        safe_edit_message_text(rep_text, chat_id, msg_id, reply_markup=rep_kb, parse_mode='HTML')
         return
 
     if data.startswith('repl_date_') or data.startswith('del_date_'):
@@ -3309,7 +4581,8 @@ def handle_admin_and_replacements_callbacks(call):
 
             cursor.execute(
                 'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+                'AND COALESCE(notify_repl, 1) = 1',
                 (eff_rev_fac, group_name),
             )
             group_users = cursor.fetchall()
@@ -3530,7 +4803,8 @@ def _save_session_exam_and_notify(chat_id, author_id, fac_code, group_name, ex_d
         )
         cursor.execute(
             'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+            'AND COALESCE(notify_session, 1) = 1',
             (eff_fac, group_name),
         )
         tg_users = [r[0] for r in cursor.fetchall()]

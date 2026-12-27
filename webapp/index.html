@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Яша — Учебный центр</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #f4f7fb);
+      --bg2: var(--tg-theme-secondary-bg-color, #ffffff);
+      --text: var(--tg-theme-text-color, #14233a);
+      --hint: var(--tg-theme-hint-color, #6b7a90);
+      --btn: var(--tg-theme-button-color, #2f7df6);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --accent: #2f7df6;
+      --accent2: #17b3a3;
+      --line: rgba(125, 145, 175, 0.22);
+      --danger: #e5484d;
+      --warn: #f0a020;
+      --ok: #1fa971;
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    body { padding-bottom: 86px; }
+    .hero {
+      background: linear-gradient(135deg, #1f5fd0 0%, #2f7df6 45%, #17b3a3 100%);
+      color: #fff; padding: 18px 16px 22px; border-radius: 0 0 26px 26px;
+      box-shadow: 0 10px 30px rgba(31, 95, 208, 0.25);
+    }
+    .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; letter-spacing: .2px; }
+    .brand .logo { width: 38px; height: 38px; border-radius: 13px; background: rgba(255,255,255,.2); display: grid; place-items: center; font-size: 21px; }
+    .user-chip { text-align: right; font-size: 12px; line-height: 1.35; opacity: .95; max-width: 58%; }
+    .user-chip b { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hero-sub { margin-top: 14px; font-size: 13px; opacity: .92; display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill { background: rgba(255,255,255,.18); border: 1px solid rgba(255,255,255,.25); padding: 5px 10px; border-radius: 999px; font-size: 12px; }
+    .wrap { padding: 14px 12px 8px; max-width: 760px; margin: 0 auto; }
+    .tabs { display: flex; gap: 6px; overflow-x: auto; padding: 4px 2px 10px; scrollbar-width: none; }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab {
+      flex: 0 0 auto; border: 1px solid var(--line); background: var(--bg2); color: var(--text);
+      padding: 9px 13px; border-radius: 999px; font-size: 13px; font-weight: 700; cursor: pointer;
+      transition: .18s; white-space: nowrap;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: transparent; box-shadow: 0 6px 16px rgba(47,125,246,.28); }
+    .section { display: none; animation: fade .18s ease; }
+    .section.active { display: block; }
+    @keyframes fade { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+    .card { background: var(--bg2); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; margin-bottom: 11px; box-shadow: 0 4px 14px rgba(20,35,58,.05); }
+    .card-title { font-weight: 800; font-size: 15px; margin: 0 0 8px; display: flex; align-items: center; gap: 7px; }
+    .muted { color: var(--hint); font-size: 12.5px; line-height: 1.45; }
+    .week-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .week-head .title { font-weight: 800; font-size: 16px; }
+    .nav-btn { border: 1px solid var(--line); background: var(--bg2); color: var(--text); border-radius: 12px; padding: 8px 12px; font-weight: 700; font-size: 13px; cursor: pointer; }
+    .nav-btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+    .day-block { margin-bottom: 12px; }
+    .day-head { display: flex; align-items: baseline; justify-content: space-between; margin: 4px 2px 7px; }
+    .day-name { font-weight: 800; font-size: 14.5px; }
+    .day-name .today-badge { background: var(--accent); color: #fff; font-size: 10.5px; border-radius: 999px; padding: 2px 7px; margin-left: 6px; vertical-align: 1px; }
+    .day-date { font-size: 12px; color: var(--hint); }
+    .lesson { display: flex; gap: 11px; background: var(--bg2); border: 1px solid var(--line); border-radius: 15px; padding: 11px 12px; margin-bottom: 7px; }
+    .lesson .time { flex: 0 0 62px; font-size: 12px; line-height: 1.35; color: var(--hint); font-variant-numeric: tabular-nums; }
+    .lesson .time b { display: block; color: var(--text); font-size: 13px; }
+    .lesson .body { min-width: 0; flex: 1; }
+    .lesson .subj { font-weight: 800; font-size: 14px; margin-bottom: 4px; }
+    .lesson .meta { font-size: 12px; color: var(--hint); display: flex; flex-wrap: wrap; gap: 5px 10px; }
+    .lesson .meta span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 800; vertical-align: middle; }
+    .badge.blue { background: rgba(47,125,246,.12); color: #2f7df6; }
+    .badge.green { background: rgba(31,169,113,.13); color: #1a8f62; }
+    .badge.red { background: rgba(229,72,77,.12); color: #d1393e; }
+    .badge.orange { background: rgba(240,160,32,.15); color: #b9770b; }
+    .badge.gray { background: rgba(107,122,144,.14); color: #6b7a90; }
+    .empty { text-align: center; padding: 26px 12px; color: var(--hint); font-size: 13.5px; }
+    .empty .e-emoji { font-size: 32px; display: block; margin-bottom: 6px; }
+    .list-item { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: 1px dashed var(--line); }
+    .list-item:last-child { border-bottom: none; padding-bottom: 0; }
+    .list-item:first-child { padding-top: 0; }
+    .list-item .li-icon { font-size: 18px; line-height: 1.2; flex: 0 0 24px; text-align: center; }
+    .list-item .li-body { flex: 1; min-width: 0; }
+    .li-title { font-weight: 700; font-size: 13.5px; margin-bottom: 2px; }
+    .li-sub { font-size: 12px; color: var(--hint); line-height: 1.4; }
+    .filter-input { width: 100%; border: 1px solid var(--line); background: var(--bg2); color: var(--text); border-radius: 13px; padding: 11px 13px; font-size: 14px; outline: none; margin-bottom: 10px; }
+    .filter-input:focus { border-color: var(--accent); }
+    .progress { height: 9px; border-radius: 999px; background: rgba(107,122,144,.18); overflow: hidden; margin: 7px 0; }
+    .progress > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2f7df6, #17b3a3); }
+    .att-subj { cursor: pointer; }
+    .att-subj-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .att-subj-name { font-weight: 800; font-size: 13.5px; }
+    .att-pct { font-weight: 800; font-size: 14px; flex: 0 0 auto; }
+    .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+    .stat-box { background: rgba(107,122,144,.09); border-radius: 12px; padding: 8px 6px; text-align: center; }
+    .stat-box b { display: block; font-size: 15px; }
+    .stat-box span { font-size: 10.5px; color: var(--hint); }
+    .footer-note { text-align: center; font-size: 11.5px; color: var(--hint); padding: 12px 8px 20px; }
+    .loading { text-align: center; padding: 40px 10px; color: var(--hint); }
+    .spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; margin: 0 auto 10px; animation: spin .8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .error-box { background: rgba(229,72,77,.1); color: #b42e33; border: 1px solid rgba(229,72,77,.25); border-radius: 14px; padding: 14px; font-size: 13.5px; line-height: 1.45; }
+    .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: rgba(20,35,58,.92); color: #fff; padding: 10px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: .2s; z-index: 50; }
+    .toast.show { opacity: 1; bottom: 28px; }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-top">
+      <div class="brand"><div class="logo">🐾</div><div>Яша • Учёба</div></div>
+      <div class="user-chip" id="userChip"><b>Загрузка…</b><span>СИ УУНиТ</span></div>
+    </div>
+    <div class="hero-sub" id="heroSub"></div>
+  </header>
+
+  <main class="wrap">
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-tab="schedule">📅 Неделя</button>
+      <button class="tab" data-tab="session">🎓 Сессия</button>
+      <button class="tab" data-tab="deadlines">⏳ Дедлайны</button>
+      <button class="tab" data-tab="archive">🗄 Архив ДЗ</button>
+      <button class="tab" data-tab="attendance">🎯 Посещаемость</button>
+    </nav>
+
+    <div id="loader" class="loading"><div class="spinner"></div><span>Яша загружает данные…</span></div>
+    <div id="errorBox" style="display:none"></div>
+
+    <section class="section active" id="sec-schedule"></section>
+    <section class="section" id="sec-session"></section>
+    <section class="section" id="sec-deadlines"></section>
+    <section class="section" id="sec-archive"></section>
+    <section class="section" id="sec-attendance"></section>
+    <div class="footer-note" id="footerNote"></div>
+  </main>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    const state = { data: null, tab: 'schedule', weekOffset: 0, archiveQuery: '', archiveTimer: null };
+    const $ = (id) => document.getElementById(id);
+
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function showToast(msg) {
+      const t = $('toast'); t.textContent = msg; t.classList.add('show');
+      clearTimeout(showToast._t); showToast._t = setTimeout(() => t.classList.remove('show'), 2200);
+    }
+    function setTab(tab) {
+      state.tab = tab;
+      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+      document.querySelectorAll('.section').forEach((s) => s.classList.toggle('active', s.id === `sec-${tab}`));
+      renderCurrentTab();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+
+    if (tg) {
+      tg.ready();
+      tg.expand();
+      try { tg.setHeaderColor && tg.setHeaderColor('#1f5fd0'); tg.setBackgroundColor && tg.setBackgroundColor('#f4f7fb'); } catch (e) {}
+    }
+
+    async function loadData(opts = {}) {
+      const initData = tg && tg.initData ? tg.initData : '';
+      if (!initData) {
+        $('loader').style.display = 'none';
+        $('errorBox').style.display = 'block';
+        $('errorBox').innerHTML = '<div class="error-box">Открой этот раздел через Telegram-бота Яши: <b>📊 Учёба → 📱 Mini App</b>. Вне Telegram авторизация недоступна.</div>';
+        return;
+      }
+      if (!opts.silent) { $('loader').style.display = 'block'; }
+      try {
+        const params = new URLSearchParams({
+          initData,
+          week_offset: String(state.weekOffset || 0),
+          archive_query: state.archiveQuery || '',
+        });
+        const apiUrl = new URL('api/webapp', window.location.href);
+        apiUrl.search = params.toString();
+        const resp = await fetch(apiUrl.toString(), { cache: 'no-store' });
+        const data = await resp.json();
+        if (!data.ok) {
+          $('loader').style.display = 'none';
+          $('errorBox').style.display = 'block';
+          $('errorBox').innerHTML = `<div class="error-box">${esc(data.message || 'Не удалось загрузить данные')}</div>`;
+          return;
+        }
+        state.data = data;
+        $('errorBox').style.display = 'none';
+        $('loader').style.display = 'none';
+        renderHeader();
+        renderCurrentTab();
+      } catch (e) {
+        $('loader').style.display = 'none';
+        $('errorBox').style.display = 'block';
+        $('errorBox').innerHTML = `<div class="error-box">Ошибка соединения с ботом: ${esc(e.message || e)}</div>`;
+      }
+    }
+
+    function renderHeader() {
+      const d = state.data; if (!d) return;
+      $('userChip').innerHTML = `<b>${esc(d.user.name)}</b><span>${esc(d.user.faculty)} • ${esc(d.user.group)}</span>`;
+      $('heroSub').innerHTML = [
+        `<span class="pill">🎓 ${esc(d.user.course)} курс</span>`,
+        `<span class="pill">🗓 ${esc(d.user.group)}</span>`,
+        `<span class="pill">🔄 ${esc(d.generated_at)}</span>`,
+      ].join('');
+      $('footerNote').textContent = `Обновлено: ${d.generated_at} • Яша, СИ (филиал) УУНиТ`;
+    }
+
+    function renderCurrentTab() {
+      if (!state.data) return;
+      ({ schedule: renderSchedule, session: renderSession, deadlines: renderDeadlines, archive: renderArchive, attendance: renderAttendance }[state.tab])();
+    }
+
+    function renderSchedule() {
+      const w = state.data.week;
+      const days = w.days || [];
+      const html = [];
+      html.push(`
+        <div class="card">
+          <div class="week-head">
+            <button class="nav-btn" id="prevWeek">← Пред.</button>
+            <div style="text-align:center">
+              <div class="title">${esc(w.monday)} — ${esc(w.saturday)}</div>
+              <div class="muted">${w.offset === 0 ? 'Текущая неделя' : (w.offset < 0 ? 'Прошлая неделя' : 'Будущая неделя')}${w.current_week > 0 ? ' • ' + w.current_week + '-я учебная' : ''}</div>
+            </div>
+            <button class="nav-btn" id="nextWeek">След. →</button>
+          </div>
+          <div style="text-align:center"><button class="nav-btn primary" id="todayWeek">📍 Текущая неделя</button></div>
+        </div>`);
+      let hasAny = false;
+      days.forEach((day) => {
+        if (!day.lessons || !day.lessons.length) return;
+        hasAny = true;
+        html.push(`<div class="day-block">
+          <div class="day-head">
+            <div class="day-name">${esc(day.day)}${day.is_today ? '<span class="today-badge">сегодня</span>' : ''}</div>
+            <div class="day-date">${esc(day.date_full)}</div>
+          </div>`);
+        day.lessons.forEach((l) => {
+          const typeBadge = l.is_replacement
+            ? '<span class="badge orange">замена</span>'
+            : (l.type ? `<span class="badge blue">${esc(l.type)}</span>` : '');
+          const meta = [];
+          if (l.room) meta.push(`📍 ${esc(l.room)}`);
+          if (l.teacher) meta.push(`👤 ${esc(l.teacher)}`);
+          html.push(`<div class="lesson">
+            <div class="time"><b>${l.pair_num ? l.pair_num + ' пара' : 'пара'}</b>${esc(l.time_label || '')}</div>
+            <div class="body">
+              <div class="subj">${esc(l.subject)} ${typeBadge}</div>
+              ${meta.length ? `<div class="meta">${meta.map((m) => `<span>${m}</span>`).join('')}</div>` : ''}
+            </div>
+          </div>`);
+        });
+        html.push('</div>');
+      });
+      if (!hasAny) {
+        html.push(`<div class="card"><div class="empty"><span class="e-emoji">😌</span>На этой неделе пар нет — можно отдыхать!</div></div>`);
+      }
+      $('sec-schedule').innerHTML = html.join('');
+      const prev = $('prevWeek'), next = $('nextWeek'), todayBtn = $('todayWeek');
+      if (prev) prev.onclick = () => { state.weekOffset = Math.max(-4, state.weekOffset - 1); loadData(); };
+      if (next) next.onclick = () => { state.weekOffset = Math.min(4, state.weekOffset + 1); loadData(); };
+      if (todayBtn) todayBtn.onclick = () => { state.weekOffset = 0; loadData(); };
+    }
+
+    function dayLabel(days) {
+      if (days < 0) return `просрочено ${Math.abs(days)} дн.`;
+      if (days === 0) return 'СЕГОДНЯ';
+      if (days === 1) return 'ЗАВТРА';
+      return `через ${days} дн.`;
+    }
+    function urgencyClass(days) {
+      if (days <= 0) return 'red';
+      if (days <= 2) return 'orange';
+      if (days <= 5) return 'blue';
+      return 'gray';
+    }
+
+    function renderSession() {
+      const s = state.data.session;
+      const html = [];
+      html.push('<div class="card"><div class="card-title">🎓 Расписание сессии</div>');
+      if (!s.upcoming.length) {
+        html.push('<div class="empty"><span class="e-emoji">✨</span>Впереди нет экзаменов, зачётов или консультаций.</div>');
+      } else {
+        s.upcoming.forEach((e) => {
+          const tl = String(e.type || '').toLowerCase();
+          const icon = (tl.includes('консульт') || tl.includes('конс.')) ? '💬' : (tl.includes('зач') ? '📝' : '🎯');
+          html.push(`<div class="list-item">
+            <div class="li-icon">${icon}</div>
+            <div class="li-body">
+              <div class="li-title">${esc(e.subject)} <span class="badge ${urgencyClass(e.days_left)}">${esc(dayLabel(e.days_left))}</span></div>
+              <div class="li-sub">${esc(e.date)}${e.time ? ' • ' + esc(e.time) : ''} • ${esc(e.type)}${e.room ? ' • 📍 ' + esc(e.room) : ''}${e.teacher ? ' • 👤 ' + esc(e.teacher) : ''}</div>
+            </div>
+          </div>`);
+        });
+      }
+      html.push('</div>');
+      if (s.passed && s.passed.length) {
+        html.push('<div class="card"><div class="card-title">📜 Прошедшие</div>');
+        s.passed.forEach((e) => {
+          html.push(`<div class="list-item">
+            <div class="li-icon">✅</div>
+            <div class="li-body"><div class="li-title">${esc(e.subject)} <span class="badge gray">${esc(e.type)}</span></div>
+            <div class="li-sub">${esc(e.date)}${e.time ? ' • ' + esc(e.time) : ''}${e.room ? ' • 📍 ' + esc(e.room) : ''}</div></div>
+          </div>`);
+        });
+        html.push('</div>');
+      }
+      $('sec-session').innerHTML = html.join('');
+    }
+
+    function renderDeadlines() {
+      const d = state.data.deadlines;
+      const html = [];
+      html.push(`<div class="card">
+        <div class="card-title">⏳ Дедлайны и нагрузка</div>
+        <div class="muted">На ближайшие 7 дней: ДЗ — <b>${(d.homeworks || []).filter((e) => e.days_left <= 7 && !e.done).length}</b>, экзаменов/зачётов — <b>${(d.exams || []).filter((e) => e.days_left <= 7).length}</b></div>
+      </div>`);
+      html.push('<div class="card"><div class="card-title">📚 Домашка</div>');
+      if (!d.homeworks.length) html.push('<div class="empty"><span class="e-emoji">✨</span>Дедлайнов по домашке нет.</div>');
+      d.homeworks.forEach((e) => {
+        const marks = (e.done ? ' <span class="badge green">✅ сделано</span>' : '') +
+          (e.has_attach ? ' <span class="badge blue">📎</span>' : '') +
+          (e.has_queue ? ' <span class="badge gray">📋</span>' : '');
+        html.push(`<div class="list-item">
+          <div class="li-icon">${e.done ? '✅' : '📘'}</div>
+          <div class="li-body">
+            <div class="li-title">${esc(e.subject)} <span class="badge ${urgencyClass(e.days_left)}">${esc(dayLabel(e.days_left))}</span>${marks}</div>
+            <div class="li-sub">${esc(e.date)}${e.text ? ' • ' + esc(e.text) : ''}</div>
+          </div>
+        </div>`);
+      });
+      html.push('</div>');
+      html.push('<div class="card"><div class="card-title">🎓 Сессия и консультации</div>');
+      if (!d.exams.length) html.push('<div class="empty"><span class="e-emoji">✨</span>Экзаменов и зачётов пока нет.</div>');
+      d.exams.forEach((e) => {
+        const tl = String(e.type || '').toLowerCase();
+        const icon = (tl.includes('консульт') || tl.includes('конс.')) ? '💬' : (tl.includes('зач') ? '📝' : '🎯');
+        html.push(`<div class="list-item">
+          <div class="li-icon">${icon}</div>
+          <div class="li-body">
+            <div class="li-title">${esc(e.subject)} <span class="badge ${urgencyClass(e.days_left)}">${esc(dayLabel(e.days_left))}</span></div>
+            <div class="li-sub">${esc(e.date)}${e.time ? ' • ' + esc(e.time) : ''} • ${esc(e.type)}${e.room ? ' • 📍 ' + esc(e.room) : ''}</div>
+          </div>
+        </div>`);
+      });
+      html.push('</div>');
+      if (d.overdue && d.overdue.length) {
+        html.push('<div class="card"><div class="card-title">⚠️ Просрочено, но не отмечено</div>');
+        d.overdue.forEach((e) => {
+          html.push(`<div class="list-item">
+            <div class="li-icon">⚠️</div>
+            <div class="li-body"><div class="li-title">${esc(e.subject)} <span class="badge red">${esc(dayLabel(e.days_left))}</span></div>
+            <div class="li-sub">${esc(e.date)}</div></div>
+          </div>`);
+        });
+        html.push('</div>');
+      }
+      $('sec-deadlines').innerHTML = html.join('');
+    }
+
+    function renderArchive() {
+      const a = state.data.archive;
+      const pct = a.total_past > 0 ? Math.round(a.done_past / a.total_past * 100) : 0;
+      const html = [];
+      html.push(`<div class="card">
+        <div class="card-title">🗄 Архив домашних заданий</div>
+        <div class="muted">Прошедших ДЗ: <b>${a.total_past}</b> • Сдано: <b>${a.done_past}</b> (${pct}%)</div>
+        <div class="progress"><i style="width:${pct}%"></i></div>
+      </div>`);
+      html.push(`<input id="archiveSearch" class="filter-input" type="search" placeholder="🔍 Поиск: предмет, текст, файл, дата…" value="${esc(a.query || '')}">`);
+      html.push('<div class="card"><div class="card-title">Прошедшие задания</div>');
+      if (!a.items.length) {
+        html.push(`<div class="empty"><span class="e-emoji">${a.query ? '🤷' : '✨'}</span>${a.query ? 'По запросу ничего не нашлось.' : 'Прошедших ДЗ пока нет.'}</div>`);
+      }
+      a.items.forEach((e) => {
+        const marks = (e.done ? ' <span class="badge green">✅</span>' : ' <span class="badge orange">⏳</span>') +
+          (e.has_attach ? ' <span class="badge blue">📎</span>' : '') +
+          (e.has_queue ? ' <span class="badge gray">📋</span>' : '');
+        html.push(`<div class="list-item">
+          <div class="li-icon">📘</div>
+          <div class="li-body">
+            <div class="li-title">${esc(e.subject)}${marks}</div>
+            <div class="li-sub">${esc(e.date)}${e.text ? ' • ' + esc(e.text) : ''}${e.doc_name ? ' • 📎 ' + esc(e.doc_name) : ''}</div>
+          </div>
+        </div>`);
+      });
+      html.push('</div>');
+      $('sec-archive').innerHTML = html.join('');
+      const input = $('archiveSearch');
+      if (input) {
+        input.addEventListener('input', () => {
+          state.archiveQuery = input.value;
+          clearTimeout(state.archiveTimer);
+          state.archiveTimer = setTimeout(() => loadData({ silent: true }).then(() => {
+            const again = $('archiveSearch');
+            if (again) { again.focus(); try { again.setSelectionRange(again.value.length, again.value.length); } catch (e) {} }
+          }), 350);
+        });
+      }
+    }
+
+    function adviceText(s) {
+      switch (s.advice_kind) {
+        case 'no_classes': return 'Проведённых пар пока нет.';
+        case 'all_excused': return 'Все прошедшие пары отмечены уважительными — пропусков нет.';
+        case 'finished_ok': return `Осталось 0 пар: итог ${s.pct}% — цель достигнута!`;
+        case 'finished_low': return `Осталось 0 пар: итог ${s.pct}% — цель пока не достигнута.`;
+        case 'safe_all': return `Цель в безопасности: можно пропустить все оставшиеся ${s.future} пар.`;
+        case 'can_skip': return `До цели можно пропустить ещё ${s.max_skips} из ${s.future}; нужно посетить минимум ${s.must_attend}.`;
+        case 'must_attend_all': return `До цели нужно посетить все оставшиеся ${s.future} пар.`;
+        case 'unreachable': return `Даже при 100% посещении оставшихся пар итог будет ${s.pct_if_all}% — ниже цели.`;
+        default: return '';
+      }
+    }
+
+    function renderAttendance() {
+      const a = state.data.attendance;
+      const html = [];
+      const totalPct = a.pct == null ? 0 : a.pct;
+      html.push(`<div class="card">
+        <div class="card-title">🎯 Посещаемость</div>
+        <div class="muted">Цель: <b>${a.goal}%</b> • Прошло пар: <b>${a.total_held}</b> • Впереди: <b>${a.total_future}</b></div>
+        ${a.total_held > 0 ? `<div class="progress"><i style="width:${totalPct}%"></i></div>
+        <div class="muted">Общая посещаемость: <b>${a.pct == null ? '—' : a.pct + '%'}</b></div>
+        <div class="stat-grid">
+          <div class="stat-box"><b>${a.total_attended}</b><span>✅ посещено</span></div>
+          <div class="stat-box"><b>${a.total_absent}</b><span>❌ пропусков</span></div>
+          <div class="stat-box"><b>${a.total_excused}</b><span>📄 уваж.</span></div>
+        </div>` : '<div class="muted" style="margin-top:8px">Проведённых пар пока нет.</div>'}
+      </div>`);
+      (a.subjects || []).forEach((s) => {
+        const pct = s.pct == null ? 0 : s.pct;
+        html.push(`<div class="card">
+          <div class="att-subj-top">
+            <div class="att-subj-name">${esc(s.name)}</div>
+            <div class="att-pct">${s.pct == null ? '—' : s.pct + '%'}</div>
+          </div>
+          <div class="progress"><i style="width:${pct}%"></i></div>
+          <div class="muted">✅ ${s.attended} из ${s.counted_total} • ❌ ${s.absent} • 📄 ${s.excused} • впереди ${s.future}</div>
+          <div class="muted" style="margin-top:5px">${esc(adviceText(s))}</div>
+        </div>`);
+      });
+      if (!(a.subjects || []).length) {
+        html.push('<div class="card"><div class="empty"><span class="e-emoji">📭</span>Расписание группы пока не загружено.</div></div>');
+      }
+      html.push('<div class="card"><div class="muted">✍️ Отмечай пропуски в Telegram-боте: <b>📊 Учёба → Посещаемость</b>. Все непройденные отметки считаются посещением.</div></div>');
+      $('sec-attendance').innerHTML = html.join('');
+    }
+
+    loadData();
+  </script>
+</body>
+</html>

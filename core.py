@@ -185,10 +185,16 @@ VK_NOTIFY_GROUP_HOOK = None
 VK_QUEUE_SIZE_HOOK = None
 
 
-def enqueue_vk_message(vk_user_id, text, attachment=None, keyboard=None):
+def enqueue_vk_message(vk_user_id, text, attachment=None, keyboard=None, broadcast_job_id=None):
     if callable(VK_SEND_HOOK):
         try:
-            VK_SEND_HOOK(int(vk_user_id), text, attachment=attachment, keyboard=keyboard)
+            if broadcast_job_id:
+                VK_SEND_HOOK(
+                    int(vk_user_id), text, attachment=attachment, keyboard=keyboard,
+                    broadcast_job_id=broadcast_job_id,
+                )
+            else:
+                VK_SEND_HOOK(int(vk_user_id), text, attachment=attachment, keyboard=keyboard)
         except Exception as e:
             print(f'Ошибка отправки в VK ({vk_user_id}): {e}')
 
@@ -210,6 +216,22 @@ def _requeue_after_delay(task, delay_sec):
     t = threading.Timer(max(1.0, float(delay_sec)), _put_back)
     t.daemon = True
     t.start()
+
+
+def _record_broadcast_task_result(task, status):
+    job_id = task.get('broadcast_job_id')
+    if not job_id:
+        return
+    uid = int(task['user_id'])
+    if status == 'ok':
+        st, err = 'ok', ''
+    elif status == 'blocked':
+        st, err = 'blocked', 'Пользователь заблокировал бота'
+    elif status == 'retry':
+        st, err = 'error', 'Превышен лимит попыток (429)'
+    else:
+        st, err = 'error', 'Ошибка отправки'
+    update_broadcast_delivery(job_id, 'tg', uid, st, err)
 
 
 def _mailing_worker():
@@ -242,9 +264,19 @@ def _mailing_worker():
             if status == 'retry' and retries < 3:
                 requeued_task = dict(task)
                 requeued_task['_retries'] = retries + 1
+                if requeued_task.get('broadcast_job_id'):
+                    update_broadcast_delivery(
+                        requeued_task['broadcast_job_id'], 'tg', int(user_id), 'pending', 'Повтор после 429'
+                    )
                 _requeue_after_delay(requeued_task, retry_after)
+            else:
+                _record_broadcast_task_result(task, status)
         except Exception as e:
             print(f'Ошибка в фоновом потоке рассылки: {e}')
+            try:
+                _record_broadcast_task_result(task, 'error')
+            except Exception:
+                pass
         finally:
             MAILING_QUEUE.task_done()
             time.sleep(MAILING_INTERVAL_SEC)
@@ -254,7 +286,7 @@ _mailing_thread = threading.Thread(target=_mailing_worker, name='MailingWorker',
 _mailing_thread.start()
 
 
-def enqueue_message(user_id, text, reply_markup=None, parse_mode='HTML'):
+def enqueue_message(user_id, text, reply_markup=None, parse_mode='HTML', broadcast_job_id=None):
     chunks = split_long_html_message(text, max_len=3900) if parse_mode == 'HTML' else [
         text[i:i + 3900] for i in range(0, len(text), 3900)
     ] or ['']
@@ -266,11 +298,15 @@ def enqueue_message(user_id, text, reply_markup=None, parse_mode='HTML'):
             'text': ch,
             'reply_markup': kb,
             'parse_mode': parse_mode,
+            'broadcast_job_id': broadcast_job_id,
             '_retries': 0,
         })
 
 
-def enqueue_hw_media(user_id, photo_ids, caption_html, reply_markup=None, doc_file_id='', doc_file_name='', hw_id=None):
+def enqueue_hw_media(
+    user_id, photo_ids, caption_html, reply_markup=None, doc_file_id='', doc_file_name='', hw_id=None,
+    broadcast_job_id=None,
+):
     MAILING_QUEUE.put({
         'kind': 'media',
         'user_id': user_id,
@@ -280,6 +316,7 @@ def enqueue_hw_media(user_id, photo_ids, caption_html, reply_markup=None, doc_fi
         'doc_file_id': doc_file_id,
         'doc_file_name': doc_file_name,
         'hw_id': hw_id,
+        'broadcast_job_id': broadcast_job_id,
         '_retries': 0,
     })
 
@@ -632,6 +669,11 @@ def cleanup_old_db_records(retention_days=365):
                 pass
         if stale_att_dates:
             cursor.executemany('DELETE FROM attendance_marks WHERE class_date = ?', stale_att_dates)
+        log_cutoff = (now_local() - timedelta(days=365)).strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute('DELETE FROM admin_log WHERE created_at < ?', (log_cutoff,))
+        bcast_cutoff = (now_local() - timedelta(days=180)).strftime('%Y-%m-%d %H:%M:%S')
+        cursor.execute('DELETE FROM broadcast_jobs WHERE created_at < ?', (bcast_cutoff,))
+        cursor.execute('DELETE FROM broadcast_deliveries WHERE job_id NOT IN (SELECT id FROM broadcast_jobs)')
         cursor.execute('PRAGMA optimize')
     try:
         wal_conn = sqlite3.connect(DB_PATH, timeout=30.0)
@@ -705,6 +747,9 @@ def init_db():
             cursor.execute('ALTER TABLE users ADD COLUMN created_at REAL DEFAULT 0')
         if 'attendance_goal' not in existing_cols:
             cursor.execute('ALTER TABLE users ADD COLUMN attendance_goal INTEGER DEFAULT 70')
+        for _ncol in ('notify_repl', 'notify_hw', 'notify_session'):
+            if _ncol not in existing_cols:
+                cursor.execute(f'ALTER TABLE users ADD COLUMN {_ncol} INTEGER DEFAULT 1')
 
         cursor.execute(
             'CREATE TABLE IF NOT EXISTS attendance_marks ('
@@ -857,9 +902,69 @@ def init_db():
             'course INTEGER DEFAULT 0, '
             'group_name TEXT DEFAULT "", '
             'bound_by INTEGER, '
-            'bound_at TEXT)'
+            'bound_at TEXT, '
+            'muted INTEGER DEFAULT 0)'
         )
+        cursor.execute('PRAGMA table_info(group_chats)')
+        gc_cols = [col[1] for col in cursor.fetchall()]
+        if 'muted' not in gc_cols:
+            cursor.execute('ALTER TABLE group_chats ADD COLUMN muted INTEGER DEFAULT 0')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_group_chats_grp ON group_chats(faculty, group_name)')
+
+        cursor.execute(
+            'CREATE TABLE IF NOT EXISTS admin_log ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'created_at TEXT, '
+            'admin_id INTEGER, '
+            'admin_username TEXT DEFAULT "", '
+            'action TEXT, '
+            'details TEXT DEFAULT "")'
+        )
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_admin_log_ts ON admin_log(created_at)')
+
+        cursor.execute(
+            'CREATE TABLE IF NOT EXISTS broadcast_jobs ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'created_at TEXT, '
+            'send_at REAL DEFAULT 0, '
+            'admin_chat_id INTEGER, '
+            'admin_id INTEGER, '
+            'payload_json TEXT DEFAULT "{}", '
+            'raw_text TEXT DEFAULT "", '
+            'photo_id TEXT DEFAULT "", '
+            'doc_file_id TEXT DEFAULT "", '
+            'doc_file_name TEXT DEFAULT "", '
+            'status TEXT DEFAULT "pending", '
+            'sent_at REAL DEFAULT 0, '
+            'target_label TEXT DEFAULT "")'
+        )
+        cursor.execute('PRAGMA table_info(broadcast_jobs)')
+        bj_cols = [col[1] for col in cursor.fetchall()]
+        if 'doc_file_id' not in bj_cols:
+            cursor.execute('ALTER TABLE broadcast_jobs ADD COLUMN doc_file_id TEXT DEFAULT ""')
+            cursor.execute('ALTER TABLE broadcast_jobs ADD COLUMN doc_file_name TEXT DEFAULT ""')
+        cursor.execute(
+            'CREATE TABLE IF NOT EXISTS broadcast_deliveries ('
+            'job_id INTEGER, '
+            'platform TEXT, '
+            'recipient_id INTEGER, '
+            'status TEXT DEFAULT "pending", '
+            'error TEXT DEFAULT "", '
+            'attempts INTEGER DEFAULT 0, '
+            'updated_at REAL DEFAULT 0, '
+            'PRIMARY KEY (job_id, platform, recipient_id))'
+        )
+        cursor.execute(
+            'CREATE TABLE IF NOT EXISTS import_backups ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'created_at TEXT, '
+            'admin_id INTEGER, '
+            'kind TEXT, '
+            'faculty TEXT DEFAULT "", '
+            'summary TEXT DEFAULT "", '
+            'payload_json TEXT, '
+            'undone INTEGER DEFAULT 0)'
+        )
 
         cursor.execute(
             'CREATE TABLE IF NOT EXISTS daily_stats ('
@@ -2453,14 +2558,35 @@ def get_group_chat_binding(chat_id):
 
 
 def get_bound_group_chats(faculty_code, group_name):
+    """Привязанные беседы групп, в которых не отключены авто-уведомления."""
     eff_fac = faculty_code or infer_faculty_by_group(group_name)
     with db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            'SELECT chat_id FROM group_chats WHERE (faculty = ? OR faculty = "") AND group_name = ?',
+            'SELECT chat_id FROM group_chats WHERE (faculty = ? OR faculty = "") AND group_name = ? '
+            'AND COALESCE(muted, 0) = 0',
             (eff_fac, group_name),
         )
         return [r[0] for r in cursor.fetchall()]
+
+
+def is_group_chat_muted(chat_id):
+    try:
+        with db_connection() as conn:
+            row = conn.execute(
+                'SELECT COALESCE(muted, 0) FROM group_chats WHERE chat_id = ?', (int(chat_id),)
+            ).fetchone()
+        return bool(row and int(row[0] or 0) == 1)
+    except Exception:
+        return False
+
+
+def set_group_chat_muted(chat_id, muted):
+    with db_connection() as conn:
+        conn.execute(
+            'UPDATE group_chats SET muted = ? WHERE chat_id = ?',
+            (1 if muted else 0, int(chat_id)),
+        )
 
 def log_stat_event(action):
     try:
@@ -2541,3 +2667,91 @@ def set_session_mode_enabled(faculty_code, group_name, enabled):
             'ON CONFLICT(faculty, group_name) DO UPDATE SET session_mode = excluded.session_mode',
             (eff_fac, group_name, val),
         )
+
+# ==============================================================================
+# УВЕДОМЛЕНИЯ, ЖУРНАЛ АДМИНА, РАССЫЛКИ, WEBAPP
+# ==============================================================================
+def get_user_notify_prefs(user_id):
+    """(мастер-уведомления, замены, новые ДЗ, сессия)."""
+    try:
+        with db_connection() as conn:
+            row = conn.execute(
+                'SELECT COALESCE(notify_updates, 0), COALESCE(notify_repl, 1), '
+                'COALESCE(notify_hw, 1), COALESCE(notify_session, 1) '
+                'FROM users WHERE user_id = ?',
+                (int(user_id),),
+            ).fetchone()
+        if not row:
+            return 0, 1, 1, 1
+        return int(row[0] or 0), int(row[1] if row[1] is not None else 1), int(row[2] if row[2] is not None else 1), int(row[3] if row[3] is not None else 1)
+    except Exception:
+        return 0, 1, 1, 1
+
+
+def log_admin_action(admin_id, action, details='', admin_username=None):
+    try:
+        if admin_username is None and admin_id:
+            with db_connection() as conn:
+                row = conn.execute('SELECT username FROM users WHERE user_id = ?', (int(admin_id),)).fetchone()
+            admin_username = (row[0] if row and row[0] else '')
+        with db_connection() as conn:
+            conn.execute(
+                'INSERT INTO admin_log (created_at, admin_id, admin_username, action, details) VALUES (?, ?, ?, ?, ?)',
+                (
+                    now_local().strftime('%Y-%m-%d %H:%M:%S'),
+                    int(admin_id or 0),
+                    str(admin_username or ''),
+                    str(action or '')[:80],
+                    str(details or '')[:1000],
+                ),
+            )
+    except Exception as e:
+        print(f'Ошибка записи admin_log: {e}')
+
+
+def update_broadcast_delivery(job_id, platform, recipient_id, status, error=''):
+    if not job_id:
+        return
+    try:
+        with db_connection() as conn:
+            conn.execute(
+                'UPDATE broadcast_deliveries SET status = ?, error = ?, updated_at = ? '
+                'WHERE job_id = ? AND platform = ? AND recipient_id = ?',
+                (
+                    str(status or 'pending'),
+                    str(error or '')[:300],
+                    time.time(),
+                    int(job_id),
+                    str(platform),
+                    int(recipient_id),
+                ),
+            )
+    except Exception as e:
+        print(f'Ошибка обновления статуса рассылки: {e}')
+
+
+def get_broadcast_report(job_id):
+    try:
+        with db_connection() as conn:
+            job = conn.execute(
+                'SELECT id, created_at, send_at, admin_chat_id, status, raw_text, target_label, sent_at '
+                'FROM broadcast_jobs WHERE id = ?',
+                (int(job_id),),
+            ).fetchone()
+            if not job:
+                return None
+            rows = conn.execute(
+                'SELECT platform, status, COUNT(*) FROM broadcast_deliveries WHERE job_id = ? '
+                'GROUP BY platform, status',
+                (int(job_id),),
+            ).fetchall()
+        counts = {}
+        for plat, st, cnt in rows:
+            counts.setdefault(plat, {})[st] = int(cnt or 0)
+        return {'job': job, 'counts': counts}
+    except Exception:
+        return None
+
+
+def get_webapp_url():
+    return (os.getenv('WEBAPP_URL') or '').strip()

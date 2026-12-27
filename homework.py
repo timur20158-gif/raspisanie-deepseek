@@ -872,7 +872,7 @@ def save_and_broadcast_homework(
         cursor.execute(
             'SELECT user_id, is_starosta, is_hw_manager, username FROM users '
             'WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? '
-            'AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+            'AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_hw, 1) = 1',
             (eff_fac, group_name),
         )
         group_users = cursor.fetchall()
@@ -1177,7 +1177,8 @@ def process_hw_edit_text(message, payload):
         )
         cursor.execute(
             'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+            'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+            'AND COALESCE(notify_hw, 1) = 1',
             (eff_fac, group_name),
         )
         group_users = cursor.fetchall()
@@ -1611,23 +1612,26 @@ def send_homeworks_for_period(chat_id, user_obj, group_name, days_limit=None, fa
 
 
 # ==============================================================================
-# 🗄 АРХИВ ДОМАШНИХ ЗАДАНИЙ (ПРОШЕДШИЕ / СДАННЫЕ / С ВЛОЖЕНИЯМИ)
+# 🗄 АРХИВ ДОМАШНИХ ЗАДАНИЙ (ПРОШЕДШИЕ / НЕ СДЕЛАННЫЕ / СДАННЫЕ + ФИЛЬТРЫ)
 # ==============================================================================
 _ARCHIVE_CTX = {}
 _ARCHIVE_CTX_LOCK = threading.Lock()
 ARCHIVE_PAGE_SIZE = 10
-ARCHIVE_MODES = ('past', 'done', 'attach')
+ARCHIVE_MODES = ('past', 'undone', 'done')
 ARCHIVE_MODE_TITLES = {
     'past': '🗄 Прошедшие',
+    'undone': '⏳ Не сделано',
     'done': '✅ Мои сданные',
-    'attach': '📎 С вложениями',
+}
+ARCHIVE_DEFAULT_CTX = {
+    'mode': 'past', 'query': '', 'page': 0, 'only_attach': False, 'sort': 'new', 'open_hw_id': None,
 }
 
 
-def _get_archive_ctx(user_id):
-    uid = int(user_id)
-    with _ARCHIVE_CTX_LOCK:
-        ctx = dict(_ARCHIVE_CTX.get(uid) or {'mode': 'past', 'query': '', 'page': 0})
+def _normalize_archive_ctx(raw_ctx=None):
+    ctx = dict(ARCHIVE_DEFAULT_CTX)
+    if raw_ctx:
+        ctx.update(raw_ctx)
     if ctx.get('mode') not in ARCHIVE_MODES:
         ctx['mode'] = 'past'
     ctx['query'] = str(ctx.get('query') or '')
@@ -1635,22 +1639,40 @@ def _get_archive_ctx(user_id):
         ctx['page'] = max(0, int(ctx.get('page') or 0))
     except (TypeError, ValueError):
         ctx['page'] = 0
+    ctx['only_attach'] = bool(ctx.get('only_attach'))
+    if ctx.get('sort') not in ('new', 'old'):
+        ctx['sort'] = 'new'
     return ctx
+
+
+def _get_archive_ctx(user_id):
+    uid = int(user_id)
+    with _ARCHIVE_CTX_LOCK:
+        raw = _ARCHIVE_CTX.get(uid)
+        if raw is not None:
+            raw = dict(raw)
+    return _normalize_archive_ctx(raw)
 
 
 def _set_archive_ctx(user_id, **kwargs):
     uid = int(user_id)
     with _ARCHIVE_CTX_LOCK:
-        ctx = dict(_ARCHIVE_CTX.get(uid) or {'mode': 'past', 'query': '', 'page': 0})
+        ctx = _normalize_archive_ctx(_ARCHIVE_CTX.get(uid))
         ctx.update(kwargs)
-        if ctx.get('mode') not in ARCHIVE_MODES:
-            ctx['mode'] = 'past'
+        ctx = _normalize_archive_ctx(ctx)
         _ARCHIVE_CTX[uid] = ctx
         if len(_ARCHIVE_CTX) > 5000:
             for old_uid in list(_ARCHIVE_CTX.keys())[:1000]:
                 if old_uid != uid:
                     _ARCHIVE_CTX.pop(old_uid, None)
         return dict(ctx)
+
+
+def _reset_archive_ctx(user_id):
+    uid = int(user_id)
+    with _ARCHIVE_CTX_LOCK:
+        _ARCHIVE_CTX[uid] = dict(ARCHIVE_DEFAULT_CTX)
+    return _get_archive_ctx(uid)
 
 
 def _archive_back_cb(user_id, hw_id, chat_id):
@@ -1678,7 +1700,41 @@ def _with_archive_back(markup, user_id, hw_id, chat_id):
     return _append_back_button(markup, _archive_back_cb(user_id, hw_id, chat_id))
 
 
-def _load_archive_data(user_id, group_name, faculty_code, mode='past', query=''):
+def _get_group_subject_teachers(group_name, faculty_code):
+    """Пары (предмет, преподаватель) из расписания и сессии — для поиска по преподавателю в архиве."""
+    eff_fac = faculty_code or infer_faculty_by_group(group_name)
+    try:
+        with db_connection() as conn:
+            rows = conn.execute(
+                'SELECT DISTINCT subject_name, teacher FROM schedules '
+                'WHERE faculty = ? AND group_name = ? AND teacher IS NOT NULL AND teacher != "" '
+                'UNION '
+                'SELECT DISTINCT subject_name, teacher FROM session_exams '
+                'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND teacher IS NOT NULL AND teacher != ""',
+                (eff_fac, group_name, eff_fac, group_name),
+            ).fetchall()
+        return [(r[0], r[1]) for r in rows if r[0] and r[1] and 'не указан' not in str(r[1]).lower()]
+    except Exception:
+        return []
+
+
+def _archive_query_is_date(query):
+    q = str(query or '').strip().replace('/', '.').replace('-', '.')
+    m = re.fullmatch(r'(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?', q)
+    if not m:
+        return None
+    try:
+        dd, mm = int(m.group(1)), int(m.group(2))
+        yy_raw = m.group(3)
+        yy = None
+        if yy_raw:
+            yy = int(yy_raw) if len(yy_raw) == 4 else int('20' + yy_raw)
+        return dd, mm, yy
+    except ValueError:
+        return None
+
+
+def _load_archive_data(user_id, group_name, faculty_code, mode='past', query='', only_attach=False, sort='new'):
     eff_fac = faculty_code or infer_faculty_by_group(group_name)
     now_dt = now_local()
     today = now_dt.date()
@@ -1699,6 +1755,9 @@ def _load_archive_data(user_id, group_name, faculty_code, mode='past', query='')
 
     done_ids = get_user_done_hw_ids(user_id)
     nq = normalize_search_text(query)
+    date_q = _archive_query_is_date(query) if nq else None
+    subj_teachers = _get_group_subject_teachers(group_name, eff_fac) if nq else []
+    author_cache = {}
     items = []
     total_past = 0
     done_past = 0
@@ -1723,34 +1782,63 @@ def _load_archive_data(user_id, group_name, faculty_code, mode='past', query='')
                 attach_past += 1
         if mode == 'past' and not is_past:
             continue
+        if mode == 'undone' and not (is_past and not is_done):
+            continue
         if mode == 'done' and not is_done:
             continue
-        if mode == 'attach' and not (is_past and has_attach):
+        if only_attach and not has_attach:
             continue
+
+        teacher_names = []
         if nq:
-            hay = ' '.join(str(x or '') for x in (hw_subj, row[3], row[6]))
-            if nq not in normalize_search_text(hay) and not is_subject_match(query, hw_subj):
-                continue
+            for t_subj, t_name in subj_teachers:
+                if is_subject_match(hw_subj, t_subj) and t_name not in teacher_names:
+                    teacher_names.append(t_name)
+            if date_q is not None:
+                q_dd, q_mm, q_yy = date_q
+                if d_obj.day != q_dd or d_obj.month != q_mm or (q_yy is not None and d_obj.year != q_yy):
+                    continue
+            else:
+                added_by = row[8]
+                if added_by not in author_cache:
+                    author_cache[added_by] = get_author_display_by_id(added_by) if added_by else ''
+                hay = ' '.join(str(x or '') for x in (
+                    hw_subj, row[3], row[6], hw_date, ', '.join(teacher_names), author_cache.get(added_by, ''),
+                ))
+                if nq not in normalize_search_text(hay) and not is_subject_match(query, hw_subj):
+                    continue
         items.append({
             'row': row,
             'date': d_obj,
             'is_done': is_done,
             'is_past': is_past,
             'has_attach': has_attach,
+            'teachers': ', '.join(teacher_names),
         })
 
-    items.sort(key=lambda it: (it['date'], it['row'][0]), reverse=True)
+    items.sort(key=lambda it: (it['date'], it['row'][0]), reverse=(sort != 'old'))
     return {
         'items': items,
         'done_ids': done_ids,
         'total_past': total_past,
         'done_past': done_past,
         'attach_past': attach_past,
+        'only_attach': bool(only_attach),
+        'sort': 'old' if sort == 'old' else 'new',
     }
 
 
-def build_archive_view(user_id, group_name, faculty_code, mode='past', query='', page=0):
-    data = _load_archive_data(user_id, group_name, faculty_code, mode=mode, query=query)
+def build_archive_view(
+    user_id, group_name, faculty_code, mode='past', query='', page=0, only_attach=None, sort=None
+):
+    ctx = _get_archive_ctx(user_id)
+    if only_attach is None:
+        only_attach = bool(ctx.get('only_attach'))
+    if sort not in ('new', 'old'):
+        sort = ctx.get('sort', 'new')
+    data = _load_archive_data(
+        user_id, group_name, faculty_code, mode=mode, query=query, only_attach=only_attach, sort=sort
+    )
     items = data['items']
     total_pages = max(1, (len(items) + ARCHIVE_PAGE_SIZE - 1) // ARCHIVE_PAGE_SIZE)
     try:
@@ -1771,18 +1859,25 @@ def build_archive_view(user_id, group_name, faculty_code, mode='past', query='',
     text += '</blockquote>\n\n'
     page_note = f' • стр. {page + 1}/{total_pages}' if total_pages > 1 else ''
     text += f'📂 <b>{mode_title}</b> • найдено: <b>{len(items)}</b>{page_note}'
+    filters_line = []
     if query:
-        text += f'\n🔍 <b>Поиск:</b> «{esc(short_text(query, 32))}»'
+        filters_line.append(f'🔍 «{esc(short_text(query, 28))}»')
+    if only_attach:
+        filters_line.append('📎 с вложениями')
+    filters_line.append('🔃 сначала давние' if sort == 'old' else '🔃 сначала недавние')
+    text += '\n<i>' + ' • '.join(filters_line) + '</i>'
     text += '\n'
     if not items:
         if query:
-            text += '\n🤷 <i>По запросу ничего не нашлось. Попробуй другое слово или сбрось поиск.</i>'
+            text += '\n🤷 <i>По запросу ничего не нашлось. Измени запрос, сбрось фильтры или нажми «🔁 Повторить поиск».</i>'
         elif mode == 'past':
             text += '\n✨ <i>Прошедших ДЗ пока нет — они появятся здесь после дедлайна.</i>'
+        elif mode == 'undone':
+            text += '\n🎉 <i>В архиве нет невыполненных заданий — так держать!</i>'
         elif mode == 'done':
             text += '\n✨ <i>Ты ещё не отмечал выполненные ДЗ. Нажми «✅ Сделал» в карточке задания.</i>'
-        else:
-            text += '\n✨ <i>В архиве пока нет заданий с вложениями.</i>'
+        if only_attach and mode != 'past':
+            text += '\n<i>Попробуй выключить фильтр «📎 Только с вложениями».</i>'
     else:
         text += '\n<i>Выбери задание — откроется карточка с вложениями и кнопкой «✅ Сделал».</i>'
 
@@ -1820,23 +1915,37 @@ def build_archive_view(user_id, group_name, faculty_code, mode='past', query='',
             nav_row.append(InlineKeyboardButton('Ещё ➡️', callback_data=f'hwarch_list_{mode}_{page + 1}'))
         markup.row(*nav_row)
 
+    markup.row(
+        InlineKeyboardButton(
+            f"📎 Только с вложениями: {'ВКЛ' if only_attach else 'ВЫКЛ'}",
+            callback_data='hwarch_toggle_attach',
+        ),
+        InlineKeyboardButton(
+            '🔃 Сначала давние' if sort == 'new' else '🔃 Сначала недавние',
+            callback_data='hwarch_toggle_sort',
+        ),
+    )
     if query:
         markup.row(
+            InlineKeyboardButton('🔁 Повторить поиск', callback_data='hwarch_rerun'),
             InlineKeyboardButton('🔍 Новый поиск', callback_data='hwarch_search'),
-            InlineKeyboardButton('🧹 Сбросить поиск', callback_data='hwarch_clear'),
         )
     else:
-        markup.row(InlineKeyboardButton('🔍 Поиск по предмету или вложению', callback_data='hwarch_search'))
+        markup.row(InlineKeyboardButton('🔍 Поиск: предмет, преподаватель, дата, файл', callback_data='hwarch_search'))
+    if query or only_attach or sort != 'new' or mode != 'past':
+        markup.row(InlineKeyboardButton('🧹 Сбросить все фильтры', callback_data='hwarch_reset_filters'))
     markup.row(
         InlineKeyboardButton('🔄 Обновить', callback_data='hwarch_refresh'),
         InlineKeyboardButton('🔙 В Домашку', callback_data='hwarch_back'),
     )
 
-    _set_archive_ctx(user_id, mode=mode, query=query, page=page)
+    _set_archive_ctx(
+        user_id, mode=mode, query=query, page=page, only_attach=bool(only_attach), sort=data['sort']
+    )
     return text, markup, data
 
 
-def open_hw_archive(chat_id, user_obj, message_id=None, call_message=None, reset=True):
+def open_hw_archive(chat_id, user_obj, message_id=None, call_message=None, reset=False):
     user = get_user_data(user_obj.id)
     if not user or not is_group_valid(user[7], user[0], user[1]):
         if call_message is not None:
@@ -1850,13 +1959,12 @@ def open_hw_archive(chat_id, user_obj, message_id=None, call_message=None, reset
             bot.send_message(chat_id, '⚠️ Сначала выбери свою группу через /start.')
         return
     if reset:
-        _set_archive_ctx(user_obj.id, mode='past', query='', page=0)
-        ctx = _get_archive_ctx(user_obj.id)
-    else:
-        ctx = _get_archive_ctx(user_obj.id)
+        _set_archive_ctx(user_obj.id, mode='past', query='', page=0, only_attach=False, sort='new')
+    ctx = _get_archive_ctx(user_obj.id)
     log_stat_event('archive')
     text, markup, _ = build_archive_view(
-        user_obj.id, user[1], user[7], mode=ctx['mode'], query=ctx['query'], page=ctx['page']
+        user_obj.id, user[1], user[7], mode=ctx['mode'], query=ctx['query'], page=ctx['page'],
+        only_attach=ctx['only_attach'], sort=ctx['sort'],
     )
     if call_message is not None:
         update_html_view(call_message, text, markup)
@@ -1876,8 +1984,9 @@ def open_archive_search_prompt(chat_id, user_id, mode='past'):
     bot.send_message(
         chat_id,
         '🔍 <b>ПОИСК ПО АРХИВУ ДЗ</b>\n\n'
-        'Напиши название предмета, слово из текста задания или имя файла вложения '
-        '(например, «математика», «реферат», «зачёт»).\n'
+        'Напиши название предмета, слово из текста задания, имя файла вложения, '
+        'дату (<code>15.12.2026</code> или <code>15.12</code>) или фамилию преподавателя.\n'
+        '<i>Например: «математика», «реферат», «Иванов», «15.12.2026».</i>\n'
         '<i>Для отмены напиши «Отмена».</i>',
         reply_markup=markup,
         parse_mode='HTML',
@@ -1893,7 +2002,7 @@ def process_hw_archive_search(message, payload):
     if not raw:
         bot.send_message(
             message.chat.id,
-            '⚠️ Отправь текстовый запрос — название предмета, слово из задания или имя файла.',
+            '⚠️ Отправь текстовый запрос — название предмета, слово из задания, имя файла, дату или преподавателя.',
         )
         return
     user = get_user_data(message.from_user.id)
@@ -1904,9 +2013,10 @@ def process_hw_archive_search(message, payload):
     if mode not in ARCHIVE_MODES:
         mode = 'past'
     query = raw[:80]
-    _set_archive_ctx(message.from_user.id, mode=mode, query=query, page=0)
+    ctx = _set_archive_ctx(message.from_user.id, mode=mode, query=query, page=0)
     text, markup, _ = build_archive_view(
-        message.from_user.id, user[1], user[7], mode=mode, query=query, page=0
+        message.from_user.id, user[1], user[7], mode=mode, query=query, page=0,
+        only_attach=ctx['only_attach'], sort=ctx['sort'],
     )
     send_long_html_message(message.chat.id, text, reply_markup=markup, parse_mode='HTML')
 
@@ -1941,7 +2051,7 @@ def handle_homework_callbacks(call):
                 parse_mode='HTML',
             )
             return
-        open_hw_archive(chat_id, call.from_user, call_message=call.message, reset=True)
+        open_hw_archive(chat_id, call.from_user, call_message=call.message, reset=False)
         return
 
     if data.startswith('hwarch_'):
@@ -1981,7 +2091,50 @@ def handle_homework_callbacks(call):
                 pass
             ctx = _get_archive_ctx(user_id)
             _set_archive_ctx(user_id, mode=ctx['mode'], query='', page=0)
-            text, markup, _ = build_archive_view(user_id, user[1], user[7], mode=ctx['mode'], query='', page=0)
+            text, markup, _ = build_archive_view(
+                user_id, user[1], user[7], mode=ctx['mode'], query='', page=0,
+                only_attach=ctx['only_attach'], sort=ctx['sort'],
+            )
+            update_html_view(call.message, text, markup)
+            return
+        if data == 'hwarch_reset_filters':
+            try:
+                bot.answer_callback_query(call.id)
+            except Exception:
+                pass
+            _reset_archive_ctx(user_id)
+            text, markup, _ = build_archive_view(
+                user_id, user[1], user[7], mode='past', query='', page=0, only_attach=False, sort='new'
+            )
+            update_html_view(call.message, text, markup)
+            return
+        if data in ('hwarch_toggle_attach', 'hwarch_toggle_sort'):
+            try:
+                bot.answer_callback_query(call.id)
+            except Exception:
+                pass
+            ctx = _get_archive_ctx(user_id)
+            if data == 'hwarch_toggle_attach':
+                _set_archive_ctx(user_id, only_attach=not ctx['only_attach'], page=0)
+            else:
+                _set_archive_ctx(user_id, sort=('old' if ctx['sort'] == 'new' else 'new'), page=0)
+            ctx2 = _get_archive_ctx(user_id)
+            text, markup, _ = build_archive_view(
+                user_id, user[1], user[7], mode=ctx2['mode'], query=ctx2['query'], page=0,
+                only_attach=ctx2['only_attach'], sort=ctx2['sort'],
+            )
+            update_html_view(call.message, text, markup)
+            return
+        if data == 'hwarch_rerun':
+            try:
+                bot.answer_callback_query(call.id, 'Поиск повторён')
+            except Exception:
+                pass
+            ctx = _get_archive_ctx(user_id)
+            text, markup, _ = build_archive_view(
+                user_id, user[1], user[7], mode=ctx['mode'], query=ctx['query'], page=0,
+                only_attach=ctx['only_attach'], sort=ctx['sort'],
+            )
             update_html_view(call.message, text, markup)
             return
         if data == 'hwarch_refresh':
@@ -1991,7 +2144,8 @@ def handle_homework_callbacks(call):
                 pass
             ctx = _get_archive_ctx(user_id)
             text, markup, _ = build_archive_view(
-                user_id, user[1], user[7], mode=ctx['mode'], query=ctx['query'], page=ctx['page']
+                user_id, user[1], user[7], mode=ctx['mode'], query=ctx['query'], page=ctx['page'],
+                only_attach=ctx['only_attach'], sort=ctx['sort'],
             )
             update_html_view(call.message, text, markup)
             return
@@ -2065,14 +2219,15 @@ def handle_homework_callbacks(call):
             if st_name == 'awaiting_hw_archive_search':
                 clear_user_state(user_id)
             prev_ctx = _get_archive_ctx(user_id)
-            keep_query = prev_ctx['query'] if prev_ctx['mode'] == mode else ''
-            _set_archive_ctx(user_id, mode=mode, query=keep_query, page=page_num)
+            # Сохранённые фильтры и поисковый запрос не сбрасываем при переключении вкладок
+            _set_archive_ctx(user_id, mode=mode, page=page_num)
             try:
                 bot.answer_callback_query(call.id)
             except Exception:
                 pass
             text, markup, _ = build_archive_view(
-                user_id, user[1], user[7], mode=mode, query=keep_query, page=page_num
+                user_id, user[1], user[7], mode=mode, query=prev_ctx['query'], page=page_num,
+                only_attach=prev_ctx['only_attach'], sort=prev_ctx['sort'],
             )
             update_html_view(call.message, text, markup)
             return
@@ -2945,7 +3100,8 @@ def handle_homework_callbacks(call):
             )
             cursor.execute(
                 'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 '
+                'AND COALESCE(notify_hw, 1) = 1',
                 (eff_del_fac, group_name),
             )
             group_users = cursor.fetchall()

@@ -1,3 +1,4 @@
+import html
 import io
 import json
 import os
@@ -17,6 +18,7 @@ from vk_api.upload import VkUpload
 from vk_api.utils import get_random_id
 
 import core
+import study_tools
 from core import (
     ADMIN_USERNAME,
     DAYS_RUS,
@@ -84,9 +86,11 @@ def _vk_sender_worker():
         if task is None:
             _VK_SEND_QUEUE.task_done()
             break
+        broadcast_job_id = task[4] if len(task) > 4 else None
+        peer_id = task[0]
         try:
             if _VK_API is not None:
-                peer_id, text, attachment, keyboard = task
+                peer_id, text, attachment, keyboard = task[:4]
                 chunks = [text[i : i + 3900] for i in range(0, len(text), 3900)] or ['']
                 for idx, ch in enumerate(chunks):
                     params = {
@@ -99,6 +103,8 @@ def _vk_sender_worker():
                     if keyboard and idx == len(chunks) - 1:
                         params['keyboard'] = keyboard
                     _VK_API.messages.send(**params)
+                if broadcast_job_id:
+                    core.update_broadcast_delivery(broadcast_job_id, 'vk', peer_id, 'ok', '')
         except ApiError as api_e:
             if getattr(api_e, 'code', None) in (901, 902):
                 try:
@@ -109,10 +115,16 @@ def _vk_sender_worker():
                         )
                 except Exception:
                     pass
+                if broadcast_job_id:
+                    core.update_broadcast_delivery(broadcast_job_id, 'vk', peer_id, 'blocked', 'Пользователь заблокировал сообщения VK')
             else:
                 print(f'Ошибка VK API ({getattr(api_e, "code", "")}): {api_e}')
+                if broadcast_job_id:
+                    core.update_broadcast_delivery(broadcast_job_id, 'vk', peer_id, 'error', f'VK API {getattr(api_e, "code", "")}')
         except Exception as e:
             print(f'Ошибка фоновой отправки VK: {e}')
+            if broadcast_job_id:
+                core.update_broadcast_delivery(broadcast_job_id, 'vk', peer_id, 'error', str(e)[:200])
         finally:
             _VK_SEND_QUEUE.task_done()
             time.sleep(0.06)
@@ -122,8 +134,8 @@ _vk_sender_thread = threading.Thread(target=_vk_sender_worker, name='VKSenderWor
 _vk_sender_thread.start()
 
 
-def enqueue_vk_msg(peer_id, text, attachment=None, keyboard=None):
-    _VK_SEND_QUEUE.put((int(peer_id), str(text or ''), attachment, keyboard))
+def enqueue_vk_msg(peer_id, text, attachment=None, keyboard=None, broadcast_job_id=None):
+    _VK_SEND_QUEUE.put((int(peer_id), str(text or ''), attachment, keyboard, broadcast_job_id))
 
 
 def notify_vk_group_users(faculty_code, group_name, plain_text, exclude_vk_id=None):
@@ -1200,12 +1212,15 @@ def build_main_kb(is_starosta=0, session_mode=False):
         kb.add_button('🎓 Сессия', color=VkKeyboardColor.PRIMARY)
         kb.add_button('📚 Домашка', color=VkKeyboardColor.POSITIVE)
         kb.add_button('🔍 Поиск', color=VkKeyboardColor.SECONDARY)
+        kb.add_line()
+        kb.add_button('📊 Учёба', color=VkKeyboardColor.SECONDARY)
     else:
         kb.add_button('📅 Сегодня', color=VkKeyboardColor.PRIMARY)
         kb.add_button('⏭ Завтра', color=VkKeyboardColor.PRIMARY)
         kb.add_button('🗓 Неделя', color=VkKeyboardColor.SECONDARY)
         kb.add_line()
         kb.add_button('📚 Домашка', color=VkKeyboardColor.POSITIVE)
+        kb.add_button('📊 Учёба', color=VkKeyboardColor.SECONDARY)
         kb.add_button('🔍 Поиск', color=VkKeyboardColor.SECONDARY)
     kb.add_line()
     kb.add_button('⚙️ Настройки', color=VkKeyboardColor.SECONDARY)
@@ -1553,7 +1568,7 @@ def _finalize_vk_hw(vk, peer_id, user_id, user, st_pl):
             )
             cursor.execute('UPDATE homeworks SET annot_queue_id = ? WHERE id = ?', (cursor.lastrowid, hw_id))
 
-        cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0', (fac_code, m_grp))
+        cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_hw, 1) = 1', (fac_code, m_grp))
         tg_users = [r[0] for r in cursor.fetchall()]
 
     author_vk = user['full_name'] or f'id{user_id}'
@@ -1683,6 +1698,373 @@ def send_vk_pair_picker_for_action(vk, peer_id, user_id, action, course, group_n
                 lbl = f'{PAIR_EMOJIS.get(p_num, f"{p_num}.")} {p_num}п ({NUM_TO_TIME_SLOT[p_num][:5]}) — свободно'
             kb.add_button(lbl[:40], color=VkKeyboardColor.PRIMARY, payload={'act': 'st_rp', 'd': date_str, 'p': p_num})
         send_vk_msg(vk, peer_id, f'🔄 Добавление замены — {day_name}, {date_str}\nВыбери номер пары:', keyboard=kb.get_keyboard())
+
+
+def _vk_plain(html_text):
+    return html.unescape(re.sub(r'<[^>]+>', '', str(html_text or '')))
+
+
+def _vk_study_fac(user):
+    return user.get('faculty') or infer_faculty_by_group(user.get('group_name', ''))
+
+
+def send_vk_study_hub(vk, peer_id, vk_user_id, user):
+    fac = _vk_study_fac(user)
+    kb = VkKeyboard(inline=True)
+    kb.add_button('⏳ Дедлайны', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_study_dl'})
+    kb.add_line()
+    kb.add_button('🗄 Архив ДЗ', color=VkKeyboardColor.POSITIVE, payload={'act': 'vk_study_ar', 'p': 0, 'm': 'past'})
+    kb.add_line()
+    kb.add_button('🎯 Посещаемость', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att', 'p': 0})
+    txt = (
+        '📊 УЧЕБНЫЙ ЦЕНТР\n'
+        f'🎓 Группа: {user.get("group_name", "")} • {get_faculty_short(fac)}\n\n'
+        '• ⏳ Дедлайны — все ДЗ и экзамены (включая консультации) на одном экране\n'
+        '• 🗄 Архив ДЗ — прошедшие задания и вложения\n'
+        '• 🎯 Посещаемость — процент по предметам, отметки пропусков и калькулятор цели'
+    )
+    send_vk_mascot_art(vk, peer_id, 'marten_classes', txt, keyboard=kb.get_keyboard())
+
+
+def send_vk_study_deadlines(vk, peer_id, vk_user_id, user):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    data = study_tools._build_deadlines_data(grp, fac, viewer_user_id=neg_uid)
+    up_hw = data['upcoming_hw']
+    exams = data['upcoming_exams']
+    overdue = data['overdue_hw']
+    hw_week = sum(1 for e in up_hw if 0 <= e['days'] <= 7 and not e['done'])
+    ex_week = sum(1 for e in exams if 0 <= e['days'] <= 7)
+    lines = [
+        '⏳ КАЛЬКУЛЯТОР ДЕДЛАЙНОВ',
+        f'🎓 {grp} • {get_faculty_short(fac)}',
+        f'📅 {now_local().strftime("%d.%m.%Y")}',
+        '',
+        f'На ближайшие 7 дней: ДЗ — {hw_week}, экзаменов/зачётов — {ex_week}',
+    ]
+    lines.append('\n📚 ДОМАШКА:')
+    if up_hw:
+        for e in up_hw[:8]:
+            marks = (' ✅' if e['done'] else '') + (' 📎' if e['has_attach'] else '') + (' 📋' if e['has_queue'] else '')
+            lines.append(f'• {study_tools._deadline_when_label(e["days"])} — {e["subject"]} ({e["date_str"][:5]}){marks}')
+        if len(up_hw) > 8:
+            lines.append(f'…и ещё {len(up_hw) - 8}')
+    else:
+        lines.append('Дедлайнов по домашке нет.')
+    lines.append('\n🎓 СЕССИЯ:')
+    if exams:
+        for e in exams[:6]:
+            t_part = f' {e["time"]}' if e['time'] else ''
+            room_part = f' • {e["room"]}' if e['room'] else ''
+            lines.append(f'• {study_tools._deadline_when_label(e["days"])} — {e["subject"]} ({e["type"]}){t_part}{room_part}')
+        if len(exams) > 6:
+            lines.append(f'…и ещё {len(exams) - 6}')
+    else:
+        lines.append('Экзаменов и зачётов пока нет.')
+    if overdue:
+        lines.append(f'\n⚠️ ПРОСРОЧЕНО, НЕ ОТМЕЧЕНО: {len(overdue)}')
+        for e in overdue[:4]:
+            lines.append(f'• {e["subject"]} ({e["date_str"]}) — просрочено {abs(e["days"])} дн.')
+    kb = VkKeyboard(inline=True)
+    kb.add_button('📚 Домашка', color=VkKeyboardColor.POSITIVE, payload={'act': 'hw_menu'})
+    kb.add_button('🗄 Архив ДЗ', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study_ar', 'p': 0, 'm': 'past'})
+    kb.add_line()
+    kb.add_button('🔄 Обновить', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_study_dl'})
+    kb.add_button('🔙 В учебный центр', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study'})
+    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
+
+
+def send_vk_study_archive(vk, peer_id, vk_user_id, user, page=0, mode='past'):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    today = now_local().date()
+    with db_connection() as conn:
+        rows = conn.execute(
+            'SELECT id, target_date, subject_name, hw_text, photo_file_id, doc_file_id, doc_file_name '
+            'FROM homeworks WHERE (faculty = ? OR faculty = "") AND group_name = ? ORDER BY id DESC',
+            (fac, grp),
+        ).fetchall()
+        done_ids = {
+            int(r[0])
+            for r in conn.execute('SELECT hw_id FROM hw_done WHERE user_id = ?', (neg_uid,)).fetchall()
+        }
+    items = []
+    for r in rows:
+        try:
+            d_obj = datetime.strptime(str(r[1]), '%d.%m.%Y').date()
+        except ValueError:
+            continue
+        is_past = d_obj < today
+        is_done = int(r[0]) in done_ids
+        if mode == 'past' and not is_past:
+            continue
+        if mode == 'done' and not is_done:
+            continue
+        items.append((d_obj, r, is_done, bool(r[4] or r[5])))
+    items.sort(key=lambda x: (x[0], x[1][0]), reverse=True)
+    per_page = 6
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    try:
+        page = max(0, min(int(page), total_pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    chunk = items[page * per_page:(page + 1) * per_page]
+    mode_title = '🗄 Прошедшие' if mode == 'past' else '✅ Мои сданные'
+    lines = [
+        '🗄 АРХИВ ДОМАШНИХ ЗАДАНИЙ',
+        f'🎓 {grp} • {get_faculty_short(fac)}',
+        f'📂 {mode_title} • найдено: {len(items)}' + (f' • стр. {page + 1}/{total_pages}' if total_pages > 1 else ''),
+        '',
+    ]
+    kb = VkKeyboard(inline=True)
+    if not chunk:
+        lines.append('✨ Здесь пока пусто.')
+    else:
+        for idx_it, (d_obj, r, is_done, has_attach) in enumerate(chunk):
+            marks = (' ✅' if is_done else '') + (' 📎' if has_attach else '')
+            lbl = f"{r[1][:5]} • {short_text(r[2], 26)}{marks}"
+            lines.append(f"• {r[1][:5]} — {r[2]}{marks}")
+            kb.add_button(lbl[:40], color=VkKeyboardColor.PRIMARY, payload={'act': 'hw_open', 'id': int(r[0])})
+            if idx_it % 2 == 1:
+                kb.add_line()
+        if len(chunk) % 2 == 1:
+            kb.add_line()
+    kb.add_button('• Прошедшие •' if mode == 'past' else 'Прошедшие', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_study_ar', 'p': 0, 'm': 'past'})
+    kb.add_button('• Мои сданные •' if mode == 'done' else 'Мои сданные', color=VkKeyboardColor.POSITIVE, payload={'act': 'vk_study_ar', 'p': 0, 'm': 'done'})
+    kb.add_line()
+    if total_pages > 1:
+        if page > 0:
+            kb.add_button('⬅️', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study_ar', 'p': page - 1, 'm': mode})
+        kb.add_button(f'{page + 1}/{total_pages}', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study_ar', 'p': page, 'm': mode})
+        if page < total_pages - 1:
+            kb.add_button('➡️', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study_ar', 'p': page + 1, 'm': mode})
+        kb.add_line()
+    kb.add_button('🔙 В учебный центр', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study'})
+    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
+
+
+def send_vk_att_overview(vk, peer_id, vk_user_id, user, page=0):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    ds = study_tools.build_attendance_dataset(user.get('course', 0), grp, fac, user_id=neg_uid)
+    goal = ds['goal']
+    subjects = ds['subjects']
+    per_page = 6
+    total_pages = max(1, (len(subjects) + per_page - 1) // per_page)
+    try:
+        page = max(0, min(int(page), total_pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    page_items = subjects[page * per_page:(page + 1) * per_page]
+    lines = [
+        '🎯 ПОСЕЩАЕМОСТЬ',
+        f'🎓 {grp} • {get_faculty_short(fac)} • цель {goal}%',
+        '',
+    ]
+    if ds['total_held'] > 0:
+        lines.append(f'📊 Общая: {build_progress_bar(ds["total_attended"], ds["total_counted"], width=10)}')
+        lines.append(
+            f'✅ {ds["total_attended"]} • ❌ {ds["total_absent"]} • 📄 {ds["total_excused"]} '
+            f'• впереди: {ds["total_future"]}'
+        )
+        lines.append('Все прошедшие пары по умолчанию считаются посещёнными — отмечай только пропуски.')
+    else:
+        lines.append('Проведённых пар пока нет — статистика появится после первых занятий.')
+    kb = VkKeyboard(inline=True)
+    if subjects:
+        lines.append('\nВыбери предмет:' + (f' (стр. {page + 1}/{total_pages})' if total_pages > 1 else ''))
+        for idx_s, subj in enumerate(page_items):
+            st = subj['stats']
+            if st['held'] > 0:
+                pct = f'{st["pct"]}%' if st['pct'] is not None else '—'
+                icon = study_tools._subject_status_icon(st['pct'], goal)
+                lbl = f'{icon} {short_text(subj["name"], 30)} — {pct} ({st["attended"]}/{st["counted_total"]})'
+            else:
+                lbl = f'⚪ {short_text(subj["name"], 30)} — впереди {st["future"]}'
+            kb.add_button(lbl[:40], color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_att_s', 'h': subj['hash']})
+            if idx_s % 2 == 1:
+                kb.add_line()
+        if len(page_items) % 2 == 1:
+            kb.add_line()
+        if total_pages > 1:
+            if page > 0:
+                kb.add_button('⬅️', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att', 'p': page - 1})
+            kb.add_button(f'{page + 1}/{total_pages}', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att', 'p': page})
+            if page < total_pages - 1:
+                kb.add_button('➡️', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att', 'p': page + 1})
+            kb.add_line()
+    kb.add_button('🔄 Обновить', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_att', 'p': page})
+    kb.add_button('🔙 В учебный центр', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study'})
+    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
+
+
+def send_vk_att_subject(vk, peer_id, vk_user_id, user, subj_hash):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    ds = study_tools.build_attendance_dataset(user.get('course', 0), grp, fac, user_id=neg_uid)
+    subj = study_tools._find_subject(ds, subj_hash)
+    if not subj:
+        send_vk_msg(vk, peer_id, '⚠️ Предмет не найден — обнови список посещаемости.')
+        return
+    st = subj['stats']
+    future = st.get('future', 0)
+    goal = ds['goal']
+    adv = study_tools._calc_goal_advice(st, future, goal)
+    advice_plain = _vk_plain(study_tools._goal_advice_line(adv['kind'], goal, future, adv, st))
+    lines = [
+        '🎯 ПОСЕЩАЕМОСТЬ ПО ПРЕДМЕТУ',
+        f'📘 {subj["name"]}',
+        f'🎓 {grp} • {get_faculty_short(fac)}',
+        '',
+    ]
+    if st['held'] > 0:
+        if st['counted_total'] > 0:
+            lines.append(f'📊 {build_progress_bar(st["attended"], st["counted_total"], width=10)} ({st["pct"]}% / цель {goal}%)')
+        lines.append(
+            f'✅ Посещено: {st["attended"]} из {st["counted_total"]} • ❌ Пропущено: {st["absent"]} • 📄 Уваж.: {st["excused"]}'
+        )
+    else:
+        lines.append('Прошедших пар по предмету пока нет.')
+    lines.append('')
+    lines.append(advice_plain)
+    if future:
+        nxt = subj['future'][0]
+        lines.append(f'📅 Впереди: {future} • ближайшая: {nxt["date_str"]} в {study_tools._fmt_hhmm(nxt["start_min"])}')
+    subtitle = (
+        f'Без цели: пропусков нет' if goal else ''
+    )
+    kb = VkKeyboard(inline=True)
+    if st['held'] > 0:
+        kb.add_button(f'🗂 Отметить пары ({st["held"]})', color=VkKeyboardColor.PRIMARY, payload={'act': 'vk_att_l', 'h': subj_hash, 'p': 0})
+        kb.add_line()
+    kb.add_button('🔄 Обновить', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att_s', 'h': subj_hash})
+    kb.add_button('🔙 К предметам', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att', 'p': 0})
+    kb.add_line()
+    kb.add_button('📊 В учебный центр', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_study'})
+    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
+
+
+def send_vk_att_classes(vk, peer_id, vk_user_id, user, subj_hash, page=0, notice=''):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    ds = study_tools.build_attendance_dataset(user.get('course', 0), grp, fac, user_id=neg_uid)
+    subj = study_tools._find_subject(ds, subj_hash)
+    if not subj:
+        send_vk_msg(vk, peer_id, '⚠️ Предмет не найден — обнови список.')
+        return
+    st = subj['stats']
+    held = subj['held']
+    per_page = 6
+    total_pages = max(1, (len(held) + per_page - 1) // per_page)
+    try:
+        page = max(0, min(int(page), total_pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    chunk = held[page * per_page:(page + 1) * per_page]
+    lines = [
+        f'🗂 ОТМЕТКА ПАР • {subj["name"]}',
+        f'📊 {st["pct"] if st["pct"] is not None else "—"}% • ✅ {st["attended"]} • ❌ {st["absent"]} • 📄 {st["excused"]}',
+        f'Страница {page + 1}/{total_pages}',
+    ]
+    if notice:
+        lines.append(notice)
+    lines.append('')
+    kb = VkKeyboard(inline=True)
+    if not held:
+        lines.append('Прошедших пар по предмету пока нет.')
+    else:
+        lines.append('Выбери пару, чтобы отметить статус:')
+        for idx_cls, item in enumerate(chunk):
+            icon = study_tools.ATT_STATUS_ICONS.get(item.get('status'), '✅')
+            pn = f' • {item["pair_num"]} пара' if item.get('pair_num') else ''
+            lbl = f'{icon} {item["date_str"][:5]} • {study_tools._fmt_hhmm(item["start_min"])}{pn}'
+            kb.add_button(lbl[:40], color=VkKeyboardColor.PRIMARY, payload={
+                'act': 'vk_att_c', 'h': subj_hash, 'd': item['date_key'], 's': item['slot_key'], 'p': page,
+            })
+            if idx_cls % 2 == 1:
+                kb.add_line()
+        if len(chunk) % 2 == 1:
+            kb.add_line()
+        if total_pages > 1:
+            if page > 0:
+                kb.add_button('⬅️', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att_l', 'h': subj_hash, 'p': page - 1})
+            kb.add_button(f'{page + 1}/{total_pages}', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att_l', 'h': subj_hash, 'p': page})
+            if page < total_pages - 1:
+                kb.add_button('➡️', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att_l', 'h': subj_hash, 'p': page + 1})
+            kb.add_line()
+    kb.add_button('🔙 К предмету', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att_s', 'h': subj_hash})
+    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
+
+
+def send_vk_att_class_menu(vk, peer_id, vk_user_id, user, subj_hash, date_key, slot_key, page=0):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    ds = study_tools.build_attendance_dataset(user.get('course', 0), grp, fac, user_id=neg_uid)
+    subj = study_tools._find_subject(ds, subj_hash)
+    item = study_tools._find_class_item(subj, date_key, slot_key) if subj else None
+    if not subj or not item:
+        send_vk_msg(vk, peer_id, '⚠️ Пара не найдена — обнови список.')
+        return
+    status = item.get('status', 'present')
+    status_lbl = study_tools.ATT_STATUS_LABELS.get(status, '✅ Посещено')
+    if status == 'present' and not item.get('marked'):
+        status_lbl += ' (по умолчанию)'
+    pn = f'{item["pair_num"]} пара' if item.get('pair_num') else 'пара'
+    try:
+        page_i = max(0, int(page))
+    except (TypeError, ValueError):
+        page_i = 0
+    lines = [
+        f'🗓 {item["date_str"]} • {item["time_slot"]}',
+        f'📘 {subj["name"]}',
+        f'⏰ {pn} • {study_tools._fmt_hhmm(item["start_min"])}–{study_tools._fmt_hhmm(item["end_min"])}',
+        f'Текущий статус: {status_lbl}',
+        '',
+        'Отметь статус пары:',
+    ]
+    kb = VkKeyboard(inline=True)
+    kb.add_button('✅ Был', color=VkKeyboardColor.POSITIVE, payload={
+        'act': 'vk_att_set', 'h': subj_hash, 'd': date_key, 's': slot_key, 'st': '1', 'p': page_i,
+    })
+    kb.add_button('❌ Пропустил', color=VkKeyboardColor.NEGATIVE, payload={
+        'act': 'vk_att_set', 'h': subj_hash, 'd': date_key, 's': slot_key, 'st': '2', 'p': page_i,
+    })
+    kb.add_button('📄 Уваж.', color=VkKeyboardColor.SECONDARY, payload={
+        'act': 'vk_att_set', 'h': subj_hash, 'd': date_key, 's': slot_key, 'st': '3', 'p': page_i,
+    })
+    kb.add_line()
+    kb.add_button('🔙 К списку пар', color=VkKeyboardColor.SECONDARY, payload={'act': 'vk_att_l', 'h': subj_hash, 'p': page_i})
+    send_vk_msg(vk, peer_id, '\n'.join(lines), keyboard=kb.get_keyboard())
+
+
+def vk_apply_att_mark(vk, peer_id, vk_user_id, user, subj_hash, date_key, slot_key, status_code, page=0):
+    fac = _vk_study_fac(user)
+    grp = user.get('group_name', '')
+    neg_uid = -abs(int(vk_user_id))
+    ds = study_tools.build_attendance_dataset(user.get('course', 0), grp, fac, user_id=neg_uid)
+    subj = study_tools._find_subject(ds, subj_hash)
+    item = study_tools._find_class_item(subj, date_key, slot_key) if subj else None
+    if not subj or not item:
+        send_vk_msg(vk, peer_id, '⚠️ Пара не найдена — обнови список.')
+        return
+    status = study_tools.ATT_STATUS_CODES.get(str(status_code), 'present')
+    study_tools._save_attendance_mark(neg_uid, fac, grp, item['subject'], item['date_str'], item['time_slot'], status)
+    alerts = {
+        'present': '✅ Отмечено: был на паре',
+        'absent': '❌ Пропуск записан',
+        'excused': '📄 Уважительная причина записана',
+    }
+    try:
+        page_i = max(0, int(page))
+    except (TypeError, ValueError):
+        page_i = 0
+    send_vk_att_classes(vk, peer_id, vk_user_id, user, subj_hash, page=page_i, notice=alerts.get(status, 'Статус обновлён'))
 
 
 def send_vk_session_view(vk, peer_id, user):
@@ -1924,6 +2306,69 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
     fac_code, course, group_name = user['faculty'], user['course'], user['group_name']
     act = pl.get('act', '')
 
+    # --- УЧЕБНЫЙ ЦЕНТР VK: ДЕДЛАЙНЫ, АРХИВ, ПОСЕЩАЕМОСТЬ ---
+    if act == 'vk_study':
+        send_vk_study_hub(vk, peer_id, user_id, user)
+        return
+
+    if act == 'vk_study_dl':
+        log_stat_event('vk_study')
+        send_vk_study_deadlines(vk, peer_id, user_id, user)
+        return
+
+    if act == 'vk_study_ar':
+        mode_ar = pl.get('m', 'past')
+        if mode_ar not in ('past', 'done'):
+            mode_ar = 'past'
+        try:
+            page_ar = int(pl.get('p', 0))
+        except (TypeError, ValueError):
+            page_ar = 0
+        send_vk_study_archive(vk, peer_id, user_id, user, page=page_ar, mode=mode_ar)
+        return
+
+    if act == 'vk_att':
+        try:
+            page_att = int(pl.get('p', 0))
+        except (TypeError, ValueError):
+            page_att = 0
+        send_vk_att_overview(vk, peer_id, user_id, user, page=page_att)
+        return
+
+    if act == 'vk_att_s':
+        send_vk_att_subject(vk, peer_id, user_id, user, str(pl.get('h', '')))
+        return
+
+    if act == 'vk_att_l':
+        try:
+            page_l = int(pl.get('p', 0))
+        except (TypeError, ValueError):
+            page_l = 0
+        send_vk_att_classes(vk, peer_id, user_id, user, str(pl.get('h', '')), page=page_l)
+        return
+
+    if act == 'vk_att_c':
+        try:
+            page_c = int(pl.get('p', 0))
+        except (TypeError, ValueError):
+            page_c = 0
+        send_vk_att_class_menu(
+            vk, peer_id, user_id, user, str(pl.get('h', '')), str(pl.get('d', '')),
+            str(pl.get('s', '')), page=page_c,
+        )
+        return
+
+    if act == 'vk_att_set':
+        try:
+            page_set = int(pl.get('p', 0))
+        except (TypeError, ValueError):
+            page_set = 0
+        vk_apply_att_mark(
+            vk, peer_id, user_id, user, str(pl.get('h', '')), str(pl.get('d', '')),
+            str(pl.get('s', '')), str(pl.get('st', '1')), page=page_set,
+        )
+        return
+
     # --- ОБРАБОТКА INLINE-КНОПОК (PAYLOAD) ---
     if act == 'day':
         off = int(pl.get('off', 0))
@@ -2078,7 +2523,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (m_fac, m_grp, ex_date, ex_time, subj, ex_type, '', '', -abs(int(user_id)), now_local().strftime('%d.%m.%Y %H:%M')),
             )
-            tg_users = [r[0] for r in cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0', (m_fac, m_grp)).fetchall()]
+            tg_users = [r[0] for r in cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_session, 1) = 1', (m_fac, m_grp)).fetchall()]
         tg_msg = f'🎓 <b>СЕССИЯ: ДОБАВЛЕН {esc(ex_type.upper())} (из VK)</b>\n<blockquote>📚 {esc(m_grp)} • {ex_date} {esc(ex_time)}</blockquote>\n📘 <b>{esc(subj)}</b>'
         for u_id in tg_users:
             enqueue_message(u_id, tg_msg, parse_mode='HTML')
@@ -2129,7 +2574,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                     cursor.execute('DELETE FROM queues WHERE id = ?', (qid_d,))
             cursor.execute('DELETE FROM hw_done WHERE hw_id = ?', (hw_id,))
             cursor.execute('DELETE FROM homeworks WHERE id = ?', (hw_id,))
-            cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0', (eff_f, h_grp))
+            cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_hw, 1) = 1', (eff_f, h_grp))
             tg_users = [r[0] for r in cursor.fetchall()]
 
         tg_del_msg = (
@@ -2208,7 +2653,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                     vk_msg = f'↩️ ОТМЕНА ПАРЫ СНЯТА\n🎓 {m_grp} • {row[0]}\n{row[1]} — снова в расписании.'
             cursor.execute(
                 'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_repl, 1) = 1',
                 (m_fac, m_grp),
             )
             tg_users = [r[0] for r in cursor.fetchall()]
@@ -2489,7 +2934,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                 )
             cursor.execute(
                 'SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") '
-                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0',
+                'AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_repl, 1) = 1',
                 (m_fac, m_grp),
             )
             tg_users = [r[0] for r in cursor.fetchall()]
@@ -2585,7 +3030,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
         return
 
     # Кнопки главного меню имеют приоритет над активным FSM-состоянием
-    if raw in ('📅 Сегодня', '⏭ Завтра', '🗓 Неделя', '📚 Домашка', '🎓 Сессия', '🔍 Поиск', '⚙️ Настройки', '🛠 Староста') and user['state']:
+    if raw in ('📅 Сегодня', '⏭ Завтра', '🗓 Неделя', '📚 Домашка', '📊 Учёба', '🎓 Сессия', '🔍 Поиск', '⚙️ Настройки', '🛠 Староста') and user['state']:
         user = upsert_vk_user(user_id, state='', payload={})
 
     # --- ОБРАБОТКА СОСТОЯНИЙ (FSM) ---
@@ -2693,7 +3138,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                     send_vk_msg(vk, peer_id, '⚠️ Задание уже удалено.', keyboard=_user_main_kb(user))
                     return
                 cursor.execute('UPDATE homeworks SET hw_text = ? WHERE id = ?', (raw, hw_id))
-                tg_users = [r[0] for r in cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0', (h_fac, h_grp)).fetchall()]
+                tg_users = [r[0] for r in cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_hw, 1) = 1', (h_fac, h_grp)).fetchall()]
             tg_msg = f'✏️ <b>ОБНОВЛЁН ТЕКСТ ДЗ (из VK)</b>\n<blockquote>🎓 {esc(h_grp)} • Дедлайн: {hrow[0]}</blockquote>\n📘 <b>{esc(hrow[1])}</b>\n📝 {esc(raw)}'
             for u_id in tg_users:
                 enqueue_message(u_id, tg_msg, parse_mode='HTML')
@@ -2772,7 +3217,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                         (m_fac, m_grp, ex_date, ex_time, subj, ex_type, teacher, room, -abs(int(user_id)), now_local().strftime('%d.%m.%Y %H:%M')),
                     )
-                    tg_users = [r[0] for r in cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0', (m_fac, m_grp)).fetchall()]
+                    tg_users = [r[0] for r in cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_session, 1) = 1', (m_fac, m_grp)).fetchall()]
                 tg_msg = f'🎓 <b>СЕССИЯ: ДОБАВЛЕН {esc(ex_type.upper())} (из VK)</b>\n<blockquote>📚 {esc(m_grp)} • {ex_date} {esc(ex_time)}</blockquote>\n📘 <b>{esc(subj)}</b>'
                 for u_id in tg_users:
                     enqueue_message(u_id, tg_msg, parse_mode='HTML')
@@ -2855,7 +3300,7 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
                     'INSERT INTO replacements (faculty, group_name, target_date, time_slot, subject_info, added_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
                     (m_fac, m_grp, d_str, t_slot, raw, -abs(int(user_id)), now_local().strftime('%d.%m.%Y %H:%M')),
                 )
-                cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0', (m_fac, m_grp))
+                cursor.execute('SELECT user_id FROM users WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND notify_updates = 1 AND COALESCE(is_blocked, 0) = 0 AND COALESCE(notify_repl, 1) = 1', (m_fac, m_grp))
                 tg_users = [r[0] for r in cursor.fetchall()]
 
             tg_msg = f'⚡ <b>НОВАЯ ЗАМЕНА (из VK)</b>\n<blockquote>🎓 {esc(m_grp)} • {d_str}</blockquote>\n🔄 {tg_format_pair_prefix(t_slot)}\n👉 <b>{esc(raw)}</b>'
@@ -2950,6 +3395,9 @@ def handle_message(vk, user_id, peer_id, text, raw_payload=None, attachments=Non
     elif raw == '📚 Домашка' or low in ('дз', 'домашка'):
         log_stat_event('vk_homework')
         send_hw_menu(vk, peer_id, user)
+    elif raw == '📊 Учёба' or low in ('учёба', 'учеба', '/study'):
+        log_stat_event('vk_study')
+        send_vk_study_hub(vk, peer_id, user_id, user)
     elif raw == '🎓 Сессия' or low == 'сессия':
         log_stat_event('vk_session')
         send_vk_session_view(vk, peer_id, user)
